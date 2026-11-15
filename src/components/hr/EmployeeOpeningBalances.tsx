@@ -4,6 +4,14 @@ import type { HRLeaveType } from '../../types'
 
 const inputClass = 'w-full rounded-lg border border-gray-300 px-3 py-2 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/30'
 const currentYear = new Date().getFullYear()
+const defaultOpeningLeaveDays: Record<string, string> = {
+  'ลากิจ': '5',
+  'ลาคลอด': '0',
+  'ลาบวช': '0',
+  'ลาป่วย': '30',
+  'ลาพักร้อน': '0',
+  'ลาไม่รับค่าจ้าง': '0',
+}
 
 type Props = { employeeId: string }
 type AttendanceForm = {
@@ -38,7 +46,7 @@ export default function EmployeeOpeningBalances({ employeeId }: Props) {
       const [types, data] = await Promise.all([fetchLeaveTypes(), fetchEmployeeOpeningData(employeeId, year)])
       setLeaveTypes(types)
       const mapped: Record<string, { days: string; note: string }> = {}
-      types.forEach((type) => { mapped[type.id] = { days: '0', note: '' } })
+      types.forEach((type) => { mapped[type.id] = { days: defaultOpeningLeaveDays[type.name.trim()] ?? '0', note: '' } })
       data.balances.forEach((row) => {
         mapped[row.leave_type_id] = { days: String(row.opening_remaining_days ?? 0), note: row.note ?? '' }
       })
