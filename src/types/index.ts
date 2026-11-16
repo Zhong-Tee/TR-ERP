@@ -56,6 +56,7 @@ export type OrderStatus =
   | 'ยกเลิก'
 
 export interface Order {
+  wy_imported?: boolean
   discount_approval_enabled?: boolean
   payment_not_required?: boolean
   shipping_conversion_pending?: boolean

@@ -2270,6 +2270,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
 
   const usesDiscountApproval = !claimFinancialLocked && !order?.source_marketplace_order_id
     && !(order as (Order & { web_import_snapshot?: unknown }) | undefined)?.web_import_snapshot
+    && !(order?.wy_imported && order.channel_code?.toUpperCase() === 'WY')
   function discountPreview(sourceItems = items): DiscountPreview {
     const price = isManualPriceChannel ? Number(formData.price || 0) : calculateChargeableItemsTotal(sourceItems.filter(i => i.product_id), isCondoSubRow)
     const discount = getDiscountInBaht(price, Number(formData.discount || 0), discountType)
@@ -4274,6 +4275,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
           }
           const orderData = {
             channel_code: order.channel_code,
+            ...(useProvidedBillNo && channelCode === 'WY' ? { wy_imported: true } : {}),
             customer_name: order.customer_name || '',
             recipient_name: order.recipient_name || null,
             customer_address: order.customer_address || '',
@@ -4480,7 +4482,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
               setWyStatus(`แปลงสำเร็จ! กำลังนำเข้า ${finalData.length} แถว...`)
               const parsed = parseWyJson(finalData)
               await processAndSaveImportedOrders(parsed, true)
-              setWyStatus(`นำเข้าเสร็จสิ้น ${finalData.length} แถว (${parsed.length} บิล)`)
+              setWyStatus(`ประมวลผลไฟล์แล้ว ${finalData.length} แถว (${parsed.length} บิล) ดูผลการบันทึกด้านล่าง`)
             } else {
               setWyStatus('ไม่พบข้อมูลที่สามารถแสดงผลได้ในไฟล์')
             }
@@ -7697,6 +7699,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
                 const file = e.target.files?.[0] || null
                 setWyFile(file)
                 setWyStatus('')
+                setImportSummary(null)
               }}
               className="block w-full text-sm"
             />
@@ -7717,6 +7720,11 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
             </div>
             {wyStatus && (
               <div className="text-sm text-gray-700">{wyStatus}</div>
+            )}
+            {importSummary && (
+              <div role="status" className="bg-gray-50 border rounded-lg p-3 text-sm whitespace-pre-line text-gray-700">
+                {importSummary}
+              </div>
             )}
           </div>
         )}

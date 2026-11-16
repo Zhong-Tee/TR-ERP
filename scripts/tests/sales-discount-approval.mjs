@@ -227,5 +227,40 @@ await test('currency snapshot comparison tolerates JavaScript floating point sum
  const result=(await q('SELECT rpc_check_order_discount($1,$2::jsonb,$3::jsonb) s',[id,JSON.stringify(header),JSON.stringify([{product_id:product,quantity:1,unit_price:100.3}])]))[0].s
  assert.equal(result.approved,true);assert.equal(result.zero_payment,true)
 })
+
+// Use the current baseline bodies before applying the WY-only exemption.
+const baseline = await fs.readFile('supabase/migrations/20261104140132_production_baseline.sql','utf8')
+for (const name of ['or_discount_state','or_guard_sales_discount']) {
+ const start=baseline.indexOf(`CREATE FUNCTION public.${name}(`)
+ const end=baseline.indexOf('END $$;',start)+'END $$;'.length
+ await db.exec(baseline.slice(start,end).replace('CREATE FUNCTION','CREATE OR REPLACE FUNCTION'))
+}
+const wyMigration=await fs.readFile('supabase/migrations/20261116100000_wy_import_discount_exemption.sql','utf8')
+await db.exec(wyMigration)
+await db.exec(wyMigration)
+await test('WY import with 3 items and discount 10 saves directly as verified',async()=>{
+ const id=(await q(`INSERT INTO or_orders(bill_no,status,channel_code,payment_method,price,shipping_cost,discount,total_amount,wy_imported)
+ VALUES('WY6911150705969','ตรวจสอบแล้ว','WY','โอน',180,0,10,170,true) RETURNING id`))[0].id
+ await q('INSERT INTO or_order_items(order_id,product_id,quantity,unit_price) VALUES($1,$2,3,60)',[id,product])
+ assert.equal((await state(id)).required,false)
+ assert.equal((await get(id)).status,'ตรวจสอบแล้ว')
+ assert.equal(Number((await get(id)).discount),10)
+ await q("UPDATE or_orders SET status='ใบสั่งงาน' WHERE id=$1",[id])
+ await assert.rejects(()=>q('UPDATE or_orders SET wy_imported=false WHERE id=$1',[id]),/แหล่งที่มา/)
+})
+await test('manual WY bills still require discount approval',async()=>{
+ const id=await bill(10);await line(id)
+ await q("UPDATE or_orders SET channel_code='WY' WHERE id=$1",[id])
+ assert.equal((await state(id)).required,true)
+ await assert.rejects(()=>q("UPDATE or_orders SET status='ตรวจสอบแล้ว' WHERE id=$1",[id]),/superadmin/)
+ await assert.rejects(()=>q('UPDATE or_orders SET wy_imported=true WHERE id=$1',[id]),/แหล่งที่มา/)
+})
+await test('WY exemption retains total validation and does not exempt other channels',async()=>{
+ await assert.rejects(()=>q(`INSERT INTO or_orders(bill_no,status,channel_code,price,shipping_cost,discount,total_amount,wy_imported)
+ VALUES('WY-bad-total','ตรวจสอบแล้ว','WY',180,0,10,180,true)`),/ยอดสุทธิ/)
+ await assert.rejects(()=>q(`INSERT INTO or_orders(bill_no,status,channel_code,price,shipping_cost,discount,total_amount,wy_imported)
+ VALUES('SHOP-marked','ตรวจสอบแล้ว','SHOP',180,0,10,170,true)`),/superadmin/)
+})
+
 console.log(`${passed} isolated database scenarios passed`)
 await db.close()
