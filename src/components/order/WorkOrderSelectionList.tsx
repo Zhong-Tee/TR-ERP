@@ -76,7 +76,7 @@ export default function WorkOrderSelectionList({
         .from('or_orders')
         .select('id, bill_no, customer_name, admin_user, tracking_number, express_receipt_number, channel_code, recipient_name, channel_order_no, scheduled_pickup_at, claim_shipping_confirmed_at, status, shipped_time, ship_due_at, overdue_at, urgency_label, urgency_color, requires_confirm_design')
         .is('work_order_id', null)
-        .order('created_at', { ascending: false })
+        .order('created_at', { ascending: true })
 
       query = query.or(PLAN_WORK_QUEUE_POSTGREST_FILTER)
       if (channelFilter) {
@@ -162,6 +162,8 @@ export default function WorkOrderSelectionList({
   }, {})
   const channelList = Object.entries(channelCounts).sort(([a], [b]) => a.localeCompare(b))
   const filteredOrders = pillChannel ? orders.filter((o) => pillChannelKeyOf(o) === pillChannel) : orders
+  // Keep the queue oldest-first for quantity selection, but show newest bills first.
+  const displayedOrders = [...filteredOrders].reverse()
 
   const toggleSelect = (id: string) => {
     if (refundBlocks[id]) return
@@ -405,7 +407,7 @@ export default function WorkOrderSelectionList({
             placeholder="เช่น 10"
             className="w-20 px-2 py-1.5 border rounded-lg text-sm"
           />
-          <span className="text-gray-500 text-xs">(จากบนลงล่าง)</span>
+          <span className="text-gray-500 text-xs">(เลือกตามวันที่สร้างบิลจากเก่าไปใหม่)</span>
         </label>
         <button
           type="button"
@@ -465,7 +467,7 @@ export default function WorkOrderSelectionList({
                 </tr>
               </thead>
               <tbody>
-                {filteredOrders.map((order) => (
+                {displayedOrders.map((order) => (
                   <tr
                     key={order.id}
                     className={`border-b border-gray-100 select-none ${selectedIds.has(order.id) ? 'bg-blue-50' : 'bg-white'} cursor-default`}
