@@ -12,6 +12,7 @@ import { sortOrderItemsForExport } from '../lib/orderItemExportSort'
 import { isCondoStampProductName } from '../lib/condoStamp'
 import { SELF_PICKUP_CHANNELS } from '../lib/channelBehavior'
 import Modal from '../components/ui/Modal'
+import PackingScanWarning, { type PackingScanWarningDetails } from '../components/packing/PackingScanWarning'
 import {
   addQueueItem,
   clearFolderHandle,
@@ -592,6 +593,7 @@ export default function Packing() {
   const [recordingState, setRecordingState] = useState<RecordingState>({ status: 'idle', tracking: null })
   const [isLoadingOrders, setIsLoadingOrders] = useState(false)
   const [previewModal, setPreviewModal] = useState<{ open: boolean; message: string }>({ open: false, message: '' })
+  const [scanWarning, setScanWarning] = useState<PackingScanWarningDetails | null>(null)
   const [folderHandle, setFolderHandleState] = useState<FileSystemDirectoryHandle | null>(null)
   const [folderPath, setFolderPath] = useState('')
   const [deviceId, setDeviceId] = useState('')
@@ -1536,6 +1538,46 @@ export default function Packing() {
     return aggregatedData[currentIndex] || null
   }, [aggregatedData, currentIndex])
 
+  useEffect(() => {
+    if (isViewOnly || !currentGroup || dialog.open || scanWarning) return
+
+    const onSpace = (event: KeyboardEvent) => {
+      if (event.code !== 'Space' && event.key !== ' ') return
+      if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return
+      const target = event.target
+      if (target instanceof HTMLElement && target !== itemScanRef.current && target !== parcelScanRef.current &&
+        (target.isContentEditable || target.closest('input, textarea, select'))) return
+      if (document.querySelector('[data-modal-content]')) return
+      const canScan = [parcelScanRef.current, itemScanRef.current].some((input) => input && !input.disabled)
+      if (!canScan) return
+
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      if (event.repeat) return
+      clearInactivityTimer()
+      playErrorSound()
+      setScanWarning({
+        reason: 'space',
+        billNo: currentGroup[0].bill_no,
+        parcelLabel: currentGroup[0].tracking_number || (currentGroup[0].is_self_pickup ? 'รับสินค้าเอง' : 'รอสแกนเลขพัสดุ'),
+      })
+    }
+
+    window.addEventListener('keydown', onSpace, true)
+    return () => window.removeEventListener('keydown', onSpace, true)
+  }, [currentGroup, dialog.open, isViewOnly, scanWarning])
+
+  function acknowledgeScanWarning() {
+    setItemScanValue('')
+    setParcelScanValue('')
+    setScanWarning(null)
+    startInactivityTimer()
+    requestAnimationFrame(() => {
+      const input = [parcelScanRef.current, itemScanRef.current].find((field) => field && !field.disabled)
+      input?.focus()
+    })
+  }
+
   const currentGroupHasCondoStamp = useMemo(
     () => currentGroup?.some((item) => isCondoStampProductName(item.product_name)) ?? false,
     [currentGroup],
@@ -2337,7 +2379,7 @@ export default function Packing() {
   }
 
   async function handleParcelScan() {
-    if (isViewOnly) return
+    if (isViewOnly || scanWarning) return
     if (!currentGroup) return
     const scanValue = parcelScanValue.trim().toUpperCase()
     if (!scanValue) return
@@ -2459,7 +2501,7 @@ export default function Packing() {
   }
 
   async function handleItemScan() {
-    if (isViewOnly) return
+    if (isViewOnly || scanWarning) return
     if (!currentGroup) return
     const scanValue = itemScanValue.trim().toUpperCase()
     if (!scanValue) return
@@ -2537,8 +2579,19 @@ export default function Packing() {
         )
       }
     } else {
+      clearInactivityTimer()
       playErrorSound()
-      setStatusMessage({ text: '❌ สินค้าไม่ถูกต้องหรือถูกสแกนแล้ว', type: 'error' })
+      const matchedUnit = group.some((item) => item.unit_uid === scanValue)
+      const normalizedScan = normalizeParcelScanInput(scanValue)
+      const matchedParcel = normalizedScan && aggregatedData.some(
+        ([item]) => item && normalizeParcelScanInput(item.tracking_number) === normalizedScan,
+      )
+      setScanWarning({
+        reason: matchedUnit ? 'duplicate-item' : matchedParcel ? 'parcel-in-item' : 'invalid-item',
+        billNo: group[0].bill_no,
+        parcelLabel: group[0].tracking_number || 'รับสินค้าเอง',
+        scannedCode: scanValue,
+      })
     }
   }
 
@@ -4332,6 +4385,7 @@ export default function Packing() {
                           </div>
                         ) : (() => {
                           const parcelDisabled =
+                            Boolean(scanWarning) ||
                             isViewOnly ||
                             currentGroup[0].parcelScanned ||
                             currentGroup[0].isOrderComplete ||
@@ -4370,6 +4424,7 @@ export default function Packing() {
                         <h3 className="font-semibold text-center">ขั้นตอนที่ 2: สแกนสินค้า</h3>
                         {(() => {
                           const itemDisabled =
+                            Boolean(scanWarning) ||
                             isViewOnly ||
                             !isQcPassGroup(currentGroup) ||
                             !isWmsReadyGroup(currentGroup) ||
@@ -4894,6 +4949,7 @@ export default function Packing() {
         </div>
       </Modal>
 
+      <PackingScanWarning warning={scanWarning} onAcknowledge={acknowledgeScanWarning} />
       <Modal
         open={dialog.open}
         onClose={closeDialog}
