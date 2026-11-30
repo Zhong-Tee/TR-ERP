@@ -267,10 +267,34 @@ export async function fetchPayHolidays(month:string): Promise<Set<string>> {
 }
 
 export async function payrollFinancialYtd(companyId:string,item:PayrollItem,cutoffMonth:string,draft=false):Promise<PayrollYtd> {
-  const allocations=await fetchAllSupabasePages<MonthlyAllocation>((from,to)=>supabase.from('hr_payroll_effective_monthly_allocations').select('*')
-    .eq('company_id',companyId).eq('employee_id',item.employee_id).lte('earning_month',`${cutoffMonth}-01`).order('earning_month').order('allocation_key').range(from,to))
-  const rows=allocations.filter(row=>!draft||row.payroll_item_id!==item.id).map(row=>({month:row.earning_month.slice(0,7),amounts:row.amounts}))
-  if(draft) for(const [month,amounts] of Object.entries(item.deduction_allocations||{[cutoffMonth]:financialValues(item)})) if(month<=cutoffMonth)rows.push({month,amounts})
+  const [allocations, confirmedItems] = await Promise.all([
+    fetchAllSupabasePages<MonthlyAllocation & { allocation_key: string }>((from,to) => supabase.from('hr_payroll_effective_monthly_allocations').select('*')
+      .eq('company_id',companyId).eq('employee_id',item.employee_id).lte('earning_month',`${cutoffMonth}-01`).order('earning_month').order('allocation_key').range(from,to)),
+    fetchAllSupabasePages<PayrollItem & { id: string; run: { payroll_month: string } }>((from,to) => supabase.from('hr_payroll_items')
+      .select('*, run:hr_payroll_runs!payroll_run_id!inner(payroll_month,company_id,status)')
+      .eq('employee_id',item.employee_id).eq('run.company_id',companyId).eq('run.status','confirmed')
+      .lte('run.payroll_month',`${cutoffMonth}-01`).order('id').range(from,to)),
+  ])
+  const rows = allocations.filter(row => !draft || row.payroll_item_id !== item.id)
+    .map(row => ({ month: row.earning_month.slice(0,7), amounts: row.amounts }))
+  const baseAllocations = new Set(allocations.filter(row => !row.allocation_key.startsWith('adjustment:'))
+    .map(row => `${row.payroll_item_id}:${row.earning_month.slice(0,7)}`))
+  for (const confirmed of confirmedItems) {
+    if (draft && confirmed.id === item.id) continue
+    const month = confirmed.run.payroll_month.slice(0,7)
+    const savedAmounts = confirmed.deduction_allocations
+    const byMonth = savedAmounts && Object.keys(savedAmounts).length ? savedAmounts : { [month]: financialValues(confirmed) }
+    for (const [earningMonth, amounts] of Object.entries(byMonth)) {
+      if (earningMonth <= cutoffMonth && !baseAllocations.has(`${confirmed.id}:${earningMonth}`)) {
+        rows.push({ month: earningMonth, amounts })
+      }
+    }
+  }
+  if (draft) {
+    for (const [month, amounts] of Object.entries(item.deduction_allocations || { [cutoffMonth]: financialValues(item) })) {
+      if (month <= cutoffMonth) rows.push({ month, amounts })
+    }
+  }
   const sum=(key:string,yearOnly=true)=>rows.filter(row=>!yearOnly||row.month.startsWith(cutoffMonth.slice(0,4))).reduce((value,row)=>value+Number(row.amounts[key]||0),0)
   return {income:Number(item.income_opening_balance||0)+sum('base_salary')+sum('position_allowance')+sum('overtime_pay')+sum('other_income'),
     personalTax:Number(item.personal_tax_opening_balance||0)+sum('personal_tax'),socialSecurity:Number(item.social_security_opening_balance||0)+sum('social_security'),

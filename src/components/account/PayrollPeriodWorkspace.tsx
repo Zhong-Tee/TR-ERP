@@ -114,6 +114,10 @@ export default function PayrollPeriodWorkspace() {
     const book=XLSX.utils.book_new();XLSX.utils.book_append_sheet(book,XLSX.utils.json_to_sheet(rows),'งวดค่าจ้าง');XLSX.writeFile(book,`งวดค่าจ้าง_${start}_${end}.xlsx`)
   }
   const shown=items.filter(item=>`${item.employee_code} ${item.employee_name} ${item.employee_nickname||''}`.toLocaleLowerCase('th-TH').includes(search.toLocaleLowerCase('th-TH')))
+  const currentEmployeeIds = new Set(items.map(item => item.employee_id))
+  const removedDraftItems = !loading && run?.status === 'draft'
+    ? (run.items || []).filter(item => !currentEmployeeIds.has(item.employee_id))
+    : []
   const totals=items.reduce((sum,item)=>({income:sum.income+payrollAmounts(item).income,deduction:sum.deduction+payrollAmounts(item).deduction,net:sum.net+payrollAmounts(item).net}),{income:0,deduction:0,net:0})
   const guardSelect=()=>{if(dirty){setMessage('มีการแก้ไขที่ยังไม่บันทึก กรุณาบันทึกร่าง หรือกดโหลดใหม่เพื่อยืนยันการทิ้งข้อมูลก่อนเปลี่ยนงวด');return false}return true}
   return <div className="space-y-4">
@@ -127,6 +131,15 @@ export default function PayrollPeriodWorkspace() {
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><div className="text-sm"><b>{loading?'กำลังโหลดสถานะงวด':run?.status==='cancelled'?'ยกเลิกแล้ว / จัดทำใหม่ได้':locked?'ยืนยันยอดแล้ว':'ร่าง · ยังไม่ยืนยันยอด'}</b>{!locked&&<p>ตรวจสลิปแล้ว {items.filter(item=>item.reviewed_at).length}/{items.length} คน</p>}{paymentDate!==payDate&&<p>วันที่จ่ายที่บันทึกไว้ {paymentDate}</p>}{!closed&&!locked&&<p className="text-amber-700">ยังไม่ปิดงวด: {end} เวลา {schedule?.cutoff_time?.slice(0,5)} น.</p>}</div><div className="flex flex-wrap gap-2"><button type="button" disabled={saving||loading} onClick={()=>setAction('reload')} className="rounded-lg border px-3 py-2">โหลดใหม่</button><button type="button" disabled={saving||!items.length} onClick={exportExcel} className="rounded-lg border px-3 py-2">Excel</button><button type="button" disabled={saving||!items.length} onClick={()=>void downloadZip()} className="rounded-lg border px-3 py-2">ZIP สลิป</button>{!locked?<><button type="button" disabled={saving||loading||!schedule?.is_active} onClick={()=>void save(false)} className="rounded-lg border px-3 py-2">บันทึกร่าง</button><button type="button" disabled={saving||loading||!closed||!items.length||items.some(item=>!item.reviewed_at)||!schedule?.is_active} onClick={()=>void save(true)} className="rounded-lg bg-emerald-600 px-3 py-2 text-white disabled:opacity-50">ยืนยันยอด / รอจ่าย</button></>:<button type="button" disabled={saving} onClick={()=>{setReason('');setAction('reopen')}} className="rounded-lg border border-amber-500 px-3 py-2 text-amber-800">เปิดปรับปรุงที่ยังไม่จ่าย</button>}{run&&run.status!=='cancelled'&&<button type="button" disabled={saving} onClick={()=>{setReason('');setAction('cancel')}} className="rounded-lg border border-red-300 px-3 py-2 text-red-700">ยกเลิกงวดที่ยังไม่จ่าย</button>}</div></div>
     </div>
     {message&&<p className="rounded-lg bg-blue-50 p-3 text-sm text-blue-800">{message}</p>}
+    {removedDraftItems.length > 0 && <section className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+      <h3 className="font-semibold">รายการในร่างเดิมที่ไม่อยู่ในตารางล่าสุด</h3>
+      <p>หากบันทึกร่าง รายการด้านล่างจะถูกนำออกจากงวดนี้ กรุณาตรวจรอบจ่ายของแต่ละคนก่อนบันทึก</p>
+      <ul className="mt-2 list-disc pl-5">
+        {removedDraftItems.map(item => <li key={item.employee_id}>
+          {item.employee_code} {item.employee_name} · สุทธิเดิม {fmt(payrollAmounts(item).net)} บาท
+        </li>)}
+      </ul>
+    </section>}
     {reviewChanges.length > 0 && <div role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
       <p className="font-medium">รายการที่เปลี่ยนและต้องตรวจสอบ</p>
       <ul className="list-disc pl-5">{reviewChanges.map(change => <li key={change}>{change}</li>)}</ul>

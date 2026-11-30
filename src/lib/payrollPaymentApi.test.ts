@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { HRCompany } from '../types'
 import type { PayrollItem, PayrollRun } from './payrollApi'
-import { buildScheduledPayroll, payrollDraftChanges, setPeriodManualAmount } from './payrollPaymentApi'
+import { buildScheduledPayroll, payrollDraftChanges, payrollFinancialYtd, setPeriodManualAmount } from './payrollPaymentApi'
 import { DEFAULT_PAY_SCHEDULE_ID, type PaySchedule } from './payrollSchedule'
 
 vi.mock('./supabase', () => ({
@@ -13,7 +13,8 @@ vi.mock('./supabase', () => ({
     }) }) }),
   },
 }))
-vi.mock('./supabasePagination', () => ({ fetchAllSupabasePages: async () => [] }))
+const { fetchPages } = vi.hoisted(() => ({ fetchPages: vi.fn().mockResolvedValue([]) }))
+vi.mock('./supabasePagination', () => ({ fetchAllSupabasePages: fetchPages }))
 vi.mock('./payrollApi', async importOriginal => ({
   ...await importOriginal<typeof import('./payrollApi')>(),
   fetchPayrollRun: async () => null,
@@ -64,5 +65,25 @@ describe('monthly payroll shared across views', () => {
 
     expect(rebuilt.reviewed_at).toBeNull()
     expect(payrollDraftChanges([old], [rebuilt])).toEqual(['EMP00003 สปส. 750 → 875'])
+  })
+})
+
+
+describe('scheduled slip cumulative income', () => {
+  const current = { employee_id: 'employee-1', base_salary: 8500 } as PayrollItem
+  const historical = { id: 'previous-slip', employee_id: current.employee_id, base_salary: 7933.33,
+    run: { payroll_month: '2026-11-01' } }
+
+  it('includes a confirmed earlier slip without an allocation', async () => {
+    fetchPages.mockResolvedValueOnce([]).mockResolvedValueOnce([historical])
+    expect((await payrollFinancialYtd(company.id, current, '2026-11', true)).income).toBeCloseTo(16433.33)
+  })
+
+  it('does not count the saved slip twice when its allocation already exists', async () => {
+    fetchPages.mockResolvedValueOnce([
+      { payroll_item_id: historical.id, earning_month: '2026-11-01',
+        allocation_key: 'previous-slip:2026-11-01', amounts: { base_salary: 7933.33 } },
+    ]).mockResolvedValueOnce([historical])
+    expect((await payrollFinancialYtd(company.id, current, '2026-11', true)).income).toBeCloseTo(16433.33)
   })
 })
