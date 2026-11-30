@@ -4,7 +4,7 @@ import { fetchAllSupabasePages } from './supabasePagination'
 import {
   calculateEmployeeEwf, calculateEmployeeSocialSecurity, calculateCappedSavings, calculateDailyWageSummary,
   fetchDailyWageSummaries, fetchMonthlyWageSummaries, fetchPayrollLeaveDeductions, fetchPayrollOvertime,
-  fetchSocialSecuritySettings, isEmployeeSocialSecurityEnabled, type PayrollItem, type PayrollRun, type PayrollType,
+  fetchSocialSecuritySettings, fetchPayrollRun, isEmployeeSocialSecurityEnabled, type PayrollItem, type PayrollRun, type PayrollType,
 } from './payrollApi'
 import { DEFAULT_PAY_SCHEDULE_ID, FINANCIAL_FIELDS, daysBetween, distributeCents, lastDateOfMonth, monthlyDailyAmounts, roundMoney, scheduleOnDate, shiftDate, type FinancialField, type PayPeriod, type PaySchedule, type PayScheduleAssignment } from './payrollSchedule'
 import type { PayrollYtd } from '../components/account/pdf/PayrollSlipPDF'
@@ -32,9 +32,12 @@ export async function savePaySchedule(schedule: Partial<PaySchedule>): Promise<P
   const query=id ? supabase.from('hr_pay_schedules').update(payload).eq('id',id) : supabase.from('hr_pay_schedules').insert(payload)
   const { data,error }=await query.select('*').single(); check(error); return data as PaySchedule
 }
+export const isDefaultMonthlyPeriod = (schedule: PaySchedule, period: PayPeriod) =>
+  schedule.id === DEFAULT_PAY_SCHEDULE_ID && period.start.endsWith('-01') && period.end === lastDateOfMonth(period.start.slice(0,7))
+
 export async function fetchPeriodRun(companyId: string,kind: PayrollType,schedule: PaySchedule,period: PayPeriod): Promise<PayrollRun | null> {
   let query=supabase.from('hr_payroll_runs').select('*, company:hr_companies!company_id(*), items:hr_payroll_items(*)').eq('company_id',companyId).eq('payroll_type',kind)
-  const legacy=schedule.id===DEFAULT_PAY_SCHEDULE_ID && period.start.endsWith('-01') && period.end===lastDateOfMonth(period.start.slice(0,7))
+  const legacy=isDefaultMonthlyPeriod(schedule,period)
   query=legacy ? query.is('schedule_id',null).eq('payroll_month',period.start) : query.eq('schedule_id',schedule.id).eq('period_start',period.start).eq('period_end',period.end)
   const { data,error }=await query.maybeSingle(); check(error); return data as PayrollRun | null
 }
@@ -70,13 +73,75 @@ export async function changePayrollRun(runId: string,reason: string,cancel=false
 export function financialValues(item: Partial<PayrollItem>): Record<FinancialField,number> {
   return Object.fromEntries(FINANCIAL_FIELDS.map(key=>[key,Number(item[key] || 0)])) as Record<FinancialField,number>
 }
-export function setPeriodManualAmount(item: PayrollItem,key: 'other_income' | 'other_deduction',amount: number): PayrollItem {
+export function setPeriodManualAmount(item: PayrollItem,key: 'personal_tax' | 'student_loan' | 'other_income' | 'other_deduction',amount: number): PayrollItem {
   const allocations=structuredClone(item.deduction_allocations || {})
   const months=Object.keys(allocations).sort()
   const weights=months.map(month=>item.earning_dates?.filter(date=>date.startsWith(month)).length || 1)
   const values=distributeCents(amount,weights)
   months.forEach((month,index)=>{allocations[month][key]=values[index]})
   return {...item,[key]:amount,deduction_allocations:allocations,reviewed_at:null,reviewed_by:null}
+}
+
+const reviewLabels = {
+  base_salary: 'ค่าจ้าง', position_allowance: 'เงินพิเศษ', overtime_pay: 'OT',
+  other_income: 'รายได้อื่น', personal_tax: 'ภาษี', social_security: 'สปส.',
+  ewf: 'EWF', savings: 'เงินสะสม', student_loan: 'กยศ.', company_loan: 'กู้บริษัทฯ',
+  leave_deduction: 'ลาเกินสิทธิ์', other_deduction: 'หักอื่น',
+  monthly_payable_days: 'วันคำนวณเงินเดือน', payable_days: 'วันจ่ายค่าจ้าง',
+  unresolved_attendance_days: 'วันรอตรวจเวลา',
+  ot_normal_hours: 'ชม. OT ปกติ', ot_holiday_hours: 'ชม. OT วันหยุด',
+  income_opening_balance: 'รายรับยกมา', personal_tax_opening_balance: 'ภาษียกมา',
+  social_security_opening_balance: 'สปส. ยกมา', ewf_opening_balance: 'EWF ยกมา',
+  student_loan_opening_balance: 'กยศ. ยกมา', savings_opening_balance: 'เงินสะสมยกมา',
+  company_loan_opening_balance: 'ยอดกู้บริษัทฯ ยกมา',
+  company_loan_opening_installments: 'งวดกู้บริษัทฯ ยกมา',
+} as const
+
+function payrollItemDates(item: PayrollItem): string[] {
+  if (item.earning_dates?.length) return item.earning_dates
+  if (item.pay_type === 'daily') return (item.daily_wage_details || []).map(detail => detail.workDate)
+  return (item.monthly_wage_details || []).flatMap(detail => daysBetween(detail.startDate, detail.endDate))
+}
+
+export function payrollReviewChanges(before: PayrollItem, after: PayrollItem): string[] {
+  const changes: string[] = []
+  for (const key of Object.keys(reviewLabels) as (keyof typeof reviewLabels)[]) {
+    if (key === 'monthly_payable_days' && (before.monthly_payable_days == null || after.monthly_payable_days == null)) continue
+    const oldValue = roundMoney(Number(before[key] || 0))
+    const newValue = roundMoney(Number(after[key] || 0))
+    if (oldValue !== newValue) changes.push(`${reviewLabels[key]} ${oldValue} → ${newValue}`)
+  }
+  const oldDates = payrollItemDates(before)
+  const newDates = payrollItemDates(after)
+  if (oldDates.length && (oldDates.length !== newDates.length || oldDates.some((date, index) => date !== newDates[index]))) {
+    const formatDates = (dates: string[]) => dates.length ? `${dates[0]} ถึง ${dates.at(-1)} (${dates.length} วัน)` : 'ไม่มีวันในงวด'
+    changes.push(`วันที่มีสิทธิ์ค่าจ้าง ${formatDates(oldDates)} → ${formatDates(newDates)}`)
+  }
+  if (before.social_security_enabled != null && before.social_security_enabled !== after.social_security_enabled) {
+    changes.push(`สถานะ สปส. ${before.social_security_enabled ? 'เข้า' : 'ไม่เข้า'} → ${after.social_security_enabled ? 'เข้า' : 'ไม่เข้า'}`)
+  }
+  for (const [key, label] of [['employee_name', 'ชื่อพนักงาน'], ['department_position', 'ตำแหน่ง']] as const) {
+    const oldValue = (before[key] || '').trim().replace(/\s+/g, ' ')
+    const newValue = (after[key] || '').trim().replace(/\s+/g, ' ')
+    if (oldValue !== newValue) changes.push(`${label} ${oldValue || '-'} → ${newValue || '-'}`)
+  }
+  return changes
+}
+
+export function payrollDraftChanges(before: PayrollItem[], after: PayrollItem[], reviewedOnly = false): string[] {
+  const previous = new Map(before.map(item => [item.employee_id, item]))
+  const changes = after.flatMap(item => {
+    const old = previous.get(item.employee_id)
+    previous.delete(item.employee_id)
+    if (!old) return reviewedOnly ? [] : [`${item.employee_code} เพิ่มเข้ามาในงวด`]
+    if (reviewedOnly && !old.reviewed_at) return []
+    const fields = payrollReviewChanges(old, item)
+    return fields.length ? [`${item.employee_code} ${fields.join(', ')}`] : []
+  })
+  for (const item of previous.values()) {
+    if (!reviewedOnly || item.reviewed_at) changes.push(`${item.employee_code} ออกจากงวด`)
+  }
+  return changes
 }
 
 export async function buildScheduledPayroll(company: HRCompany,kind: PayrollType,schedule: PaySchedule,period: PayPeriod,existing: PayrollRun | null): Promise<{ items: PayrollItem[]; reservedCount: number }> {
@@ -87,6 +152,11 @@ export async function buildScheduledPayroll(company: HRCompany,kind: PayrollType
     && (!employee.hire_date || employee.hire_date<=period.end) && (!employee.contract_end_date || employee.contract_end_date>=period.start)
     && (kind==='daily' || isEmployeeSocialSecurityEnabled(employee)===(kind==='permanent')))
   if(!employees.length) return {items:[],reservedCount:0}
+  const legacyMonthly = kind !== 'daily' && isDefaultMonthlyPeriod(schedule, period)
+  const otherRun = legacyMonthly
+    ? await fetchPayrollRun(period.start.slice(0,7), company.id, kind === 'permanent' ? 'monthly_uninsured' : 'permanent')
+    : null
+  const confirmedElsewhere = new Set(otherRun?.status === 'confirmed' ? otherRun.items?.map(item => item.employee_id) : [])
   const ids=employees.map(employee=>employee.id)
   const [assignments,reservations,allocations,settings]=await Promise.all([
     fetchAllSupabasePages<PayScheduleAssignment>((from,to)=>supabase.from('hr_employee_pay_schedule_history').select('*').in('employee_id',ids).lte('effective_date',period.end).order('effective_date',{ascending:false}).order('created_at',{ascending:false}).order('id').range(from,to)),
@@ -106,7 +176,7 @@ export async function buildScheduledPayroll(company: HRCompany,kind: PayrollType
         : monthlyDailyAmounts(monthly[employee.id]?.details || []).map(detail=>detail.date)
       eligible[employee.id]=candidateDates.filter(date=>{
         if(date<period.start || date>period.end || scheduleOnDate(employee.id,date,assignments)!==schedule.id) return false
-        if(blocked.has(`${employee.id}:${date}`)) { reservedCount++;return false }
+        if(confirmedElsewhere.has(employee.id) || blocked.has(`${employee.id}:${date}`)) { reservedCount++;return false }
         return true
       })
     }
@@ -142,7 +212,7 @@ export async function buildScheduledPayroll(company: HRCompany,kind: PayrollType
         leave_deduction:kind!=='daily' && lastDue ? Math.max(0,roundMoney((leave[employee.id]||0)-sum('leave_deduction'))) : 0,other_deduction:0}
       let item=byEmployee.get(employee.id)
       if(!item) {
-        item={employee_id:employee.id,employee_code:employee.employee_code,employee_name:`${employee.prefix || ''}${employee.first_name} ${employee.last_name}`.trim(),employee_nickname:employee.nickname,
+        item={employee_id:employee.id,employee_code:employee.employee_code,employee_name:`${employee.prefix || ''}${employee.first_name} ${employee.last_name}`.replace(/\s+/g, ' ').trim(),employee_nickname:employee.nickname,
           department_position:[employee.department?.name,employee.position?.name].filter(Boolean).join(' / '),pay_type:kind==='daily'?'daily':'permanent',social_security_enabled:isEmployeeSocialSecurityEnabled(employee),
           ...financialValues({}),ot_normal_hours:0,ot_holiday_hours:0,
           income_opening_balance:Number(employee.income_opening_balance)||0,personal_tax_opening_balance:Number(employee.personal_tax_opening_balance)||0,social_security_opening_balance:Number(employee.social_security_opening_balance)||0,
@@ -162,18 +232,30 @@ export async function buildScheduledPayroll(company: HRCompany,kind: PayrollType
       } else {
         item.monthly_rate=monthlyDays.at(-1)?.rate || 0
         const details=monthlyDays.map(day=>({startDate:day.date,endDate:day.date,monthlyRate:day.rate,positionAllowance:0,calendarDays:1,payableDays:day.rate?day.salary/day.rate*30:1,amount:day.salary,allowanceAmount:day.allowance}))
-        item.monthly_wage_details!.push(...details);item.monthly_payable_days=roundMoney(Number(item.monthly_payable_days)+details.reduce((sum,detail)=>sum+detail.payableDays,0))
+        const fullMonthlyWage = legacyMonthly && monthly[employee.id]?.calendarDays === monthlyDays.length
+          ? monthly[employee.id] : undefined
+        item.monthly_wage_details!.push(...(fullMonthlyWage?.details || details))
+        item.monthly_payable_days=roundMoney(Number(item.monthly_payable_days)+(fullMonthlyWage?.payableDays ?? details.reduce((sum,detail)=>sum+detail.payableDays,0)))
       }
     }
   }
   const saved=new Map((existing?.items || []).map(item=>[item.employee_id,item]))
   for(const item of byEmployee.values()) {
     const old=saved.get(item.employee_id)
-    if(old) {
-      Object.assign(item,setPeriodManualAmount(item,'other_income',Number(old.other_income)||0))
-      Object.assign(item,setPeriodManualAmount(item,'other_deduction',Number(old.other_deduction)||0))
-      const unchanged=FINANCIAL_FIELDS.every(key=>Number(item[key])===Number(old[key])) && JSON.stringify(item.earning_dates)===JSON.stringify(old.earning_dates)
-      item.id=old.id;item.payroll_run_id=old.payroll_run_id;item.reviewed_at=unchanged?old.reviewed_at:null;item.reviewed_by=unchanged?old.reviewed_by:null
+    const transferred = otherRun?.status === 'draft' ? otherRun.items?.find(row => row.employee_id === item.employee_id) : undefined
+    const manual = old || transferred
+    if (manual) {
+      const fields = legacyMonthly
+        ? ['personal_tax','student_loan','other_income','other_deduction'] as const
+        : ['other_income','other_deduction'] as const
+      for (const key of fields) Object.assign(item,setPeriodManualAmount(item,key,Number(manual[key])||0))
+    }
+    if (old) {
+      const unchanged = payrollReviewChanges(old, item).length === 0
+      item.id=old.id
+      item.payroll_run_id=old.payroll_run_id
+      item.reviewed_at=unchanged?old.reviewed_at:null
+      item.reviewed_by=unchanged?old.reviewed_by:null
     }
   }
   return {items:[...byEmployee.values()].sort((a,b)=>a.employee_code.localeCompare(b.employee_code,'en',{numeric:true})),reservedCount}

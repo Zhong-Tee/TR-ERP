@@ -1,0 +1,68 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { HRCompany } from '../types'
+import type { PayrollItem, PayrollRun } from './payrollApi'
+import { buildScheduledPayroll, payrollDraftChanges, setPeriodManualAmount } from './payrollPaymentApi'
+import { DEFAULT_PAY_SCHEDULE_ID, type PaySchedule } from './payrollSchedule'
+
+vi.mock('./supabase', () => ({
+  supabase: {
+    from: () => ({ select: () => ({ eq: async () => ({
+      data: [{ id: 'employee-1', employee_code: 'EMP00003', first_name: 'First', last_name: 'Last',
+        employment_status: 'active', contract_type: 'permanent', monthly_personal_tax: 0, monthly_student_loan: 0 }],
+      error: null,
+    }) }) }),
+  },
+}))
+vi.mock('./supabasePagination', () => ({ fetchAllSupabasePages: async () => [] }))
+vi.mock('./payrollApi', async importOriginal => ({
+  ...await importOriginal<typeof import('./payrollApi')>(),
+  fetchPayrollRun: async () => null,
+  fetchSocialSecuritySettings: async () => ({}),
+  isEmployeeSocialSecurityEnabled: () => true,
+  calculateEmployeeSocialSecurity: () => 875,
+  fetchMonthlyWageSummaries: async () => ({
+    'employee-1': { calendarDays: 30, payableDays: 30, monthlyRate: 56500, details: [{
+      startDate: '2026-11-01', endDate: '2026-11-30', calendarDays: 30, payableDays: 30,
+      monthlyRate: 56500, positionAllowance: 0, amount: 56500, allowanceAmount: 0,
+    }] },
+  }),
+  fetchDailyWageSummaries: async () => ({}),
+  fetchPayrollLeaveDeductions: async () => ({}),
+  fetchPayrollOvertime: async () => ({}),
+}))
+
+const company = { id: 'company-1', ewf_enabled: false } as HRCompany
+const schedule = { id: DEFAULT_PAY_SCHEDULE_ID, deduction_policy: 'last' } as PaySchedule
+const period = { start: '2026-11-01', end: '2026-11-30', paymentDate: '2026-11-30' }
+const reviewedAt = '2026-11-30T10:00:00.000Z'
+
+async function reviewedDraft() {
+  const [initial] = (await buildScheduledPayroll(company, 'permanent', schedule, period, null)).items
+  const edited = setPeriodManualAmount(setPeriodManualAmount(initial, 'personal_tax', 2000), 'student_loan', 239)
+  return { ...edited, id: 'item-1', reviewed_at: reviewedAt, reviewed_by: 'reviewer-1' }
+}
+
+describe('monthly payroll shared across views', () => {
+  it('keeps saved tax, student loan and review status when reopening an older monthly draft', async () => {
+    const item = await reviewedDraft()
+    const old = { ...item, earning_dates: null, deduction_allocations: null } satisfies PayrollItem
+    const draft = { id: 'run-1', status: 'draft', items: [old] } as PayrollRun
+    const [rebuilt] = (await buildScheduledPayroll(company, 'permanent', schedule, period, draft)).items
+
+    expect(rebuilt).toMatchObject({ personal_tax: 2000, student_loan: 239, reviewed_at: reviewedAt,
+      deduction_allocations: { '2026-11': { personal_tax: 2000, student_loan: 239 } } })
+    expect(payrollDraftChanges([old], [rebuilt])).toEqual([])
+  })
+
+  it('keeps the review across equivalent date formats and clears it when a real amount differs', async () => {
+    const item = await reviewedDraft()
+    const detail = item.monthly_wage_details![0]
+    const old = { ...item, earning_dates: null, social_security: 750,
+      monthly_wage_details: item.earning_dates!.map(date => ({ ...detail, startDate: date, endDate: date })) }
+    const draft = { id: 'run-1', status: 'draft', items: [old] } as PayrollRun
+    const [rebuilt] = (await buildScheduledPayroll(company, 'permanent', schedule, period, draft)).items
+
+    expect(rebuilt.reviewed_at).toBeNull()
+    expect(payrollDraftChanges([old], [rebuilt])).toEqual(['EMP00003 สปส. 750 → 875'])
+  })
+})

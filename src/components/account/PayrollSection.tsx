@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { pdf } from '@react-pdf/renderer'
 import * as XLSX from 'xlsx'
 import JSZip from 'jszip'
 import { useAuthContext } from '../../contexts/AuthContext'
-import type { HRCompany, HREmployee } from '../../types'
+import type { HRCompany } from '../../types'
 import {
-  fetchMonthlyWageSummaries, fetchPayrollLeaveDeductions, fetchHRCompanies, fetchPayrollEmployees, fetchPayrollHistory,
-  fetchPayrollRun, fetchSocialSecuritySettings, fetchPayrollOvertime, isEmployeeSocialSecurityEnabled, calculateEmployeeSocialSecurity, fetchPayrollRevisions, reopenMonthlyPayroll, calculateCappedSavings, calculateEmployeeEwf, savePayrollRun,
+  fetchHRCompanies, fetchPayrollHistory, fetchPayrollRun, fetchPayrollRevisions, reopenMonthlyPayroll, savePayrollRun,
   type PayrollItem, type PayrollRun, type PayrollRevision,
 } from '../../lib/payrollApi'
 import PayrollSlipPDF, { type PayrollYtd } from './pdf/PayrollSlipPDF'
@@ -14,16 +13,15 @@ import PayrollPeriodWorkspace from './PayrollPeriodWorkspace'
 import PayrollPaymentsPanel from './PayrollPaymentsPanel'
 import DailyPayrollSection from './DailyPayrollSection'
 import Modal from '../ui/Modal'
-import { appendMissingMonthlyEmployees, monthlyPayrollGroup } from '../../lib/payrollGroups'
-import { resolvePayrollLeaveDeduction } from '../../lib/payrollLeaveDeduction'
+import { monthlyPayrollGroup } from '../../lib/payrollGroups'
+import { buildScheduledPayroll, fetchPayHolidays, fetchPaySchedules, payrollDraftChanges, setPeriodManualAmount } from '../../lib/payrollPaymentApi'
+import { DEFAULT_PAY_SCHEDULE_ID, lastDateOfMonth, schedulePeriods, type PaySchedule } from '../../lib/payrollSchedule'
 
 type PayrollView = 'scheduled' | 'payroll' | 'uninsured' | 'daily' | 'history'
 
 const currentMonth = () => new Date().toISOString().slice(0, 7)
 const fmt = (value: number) => Number(value || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const monthLabel = (month: string) => new Date(`${month}-01T00:00:00`).toLocaleDateString('th-TH', { month: 'long', year: 'numeric' })
-const employeeFullName = (employee: { prefix?: string; first_name: string; last_name: string }) =>
-  `${employee.prefix || ''}${employee.first_name} ${employee.last_name}`.replace(/\s+/g, ' ').trim()
 const safeFilePart = (value: string) => value.replace(/[\\/:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim()
 const slipFileName = (item: PayrollItem, targetMonth: string) => {
   const employee = item.employee_nickname
@@ -39,30 +37,28 @@ const calc = (item: PayrollItem) => {
   return { gross, deduction, net: gross - deduction }
 }
 
-const employeeOpeningBalances = (employee: HREmployee) => ({
-  income_opening_balance: Number(employee.income_opening_balance) || 0,
-  personal_tax_opening_balance: Number(employee.personal_tax_opening_balance) || 0,
-  social_security_opening_balance: Number(employee.social_security_opening_balance) || 0,
-  ewf_opening_balance: Number(employee.ewf_opening_balance) || 0,
-  student_loan_opening_balance: Number(employee.student_loan_opening_balance) || 0,
-  savings_opening_balance: Number(employee.savings_opening_balance) || 0,
-  company_loan_opening_balance: Number(employee.company_loan_opening_balance) || 0,
-  company_loan_opening_installments: Number(employee.company_loan_opening_installments) || 0,
-})
+const editableAmountFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 20 })
 
-const savingsPaidBeforeMonth = (history: PayrollRun[], employeeId: string, targetMonth: string) => history
-  .filter((payrollRun) => payrollRun.payroll_month.slice(0, 7) < targetMonth)
-  .flatMap((payrollRun) => payrollRun.items || [])
-  .filter((item) => item.employee_id === employeeId)
-  .reduce((sum, item) => sum + Number(item.savings || 0), 0)
+function PayrollAmountInput({ value, onChange }: { value: number; onChange: (amount: number) => void }) {
+  const [draft, setDraft] = useState<string | null>(null)
 
-const employeeSavingsForMonth = (employee: HREmployee, history: PayrollRun[], targetMonth: string) =>
-  calculateCappedSavings({
-    monthlySavings: Number(employee.monthly_savings) || 0,
-    openingBalance: Number(employee.savings_opening_balance) || 0,
-    priorSavings: savingsPaidBeforeMonth(history, employee.id, targetMonth),
-    maximumBalance: employee.savings_maximum,
-  })
+  return <input
+    type="text"
+    inputMode="decimal"
+    value={draft ?? editableAmountFormat.format(value)}
+    onFocus={() => setDraft(String(value))}
+    onBlur={() => setDraft(null)}
+    onChange={(event) => {
+      const text = event.target.value.replace(/[^\d.]/g, '')
+      const amount = Number(text)
+      if (!Number.isFinite(amount) && text !== '.') return
+      setDraft(text)
+      const numericValue = text === '.' ? 0 : amount
+      if (numericValue !== value) onChange(numericValue)
+    }}
+    className="w-24 rounded border px-2 py-1 text-right"
+  />
+}
 
 export default function PayrollSection() {
   const { user } = useAuthContext()
@@ -87,7 +83,9 @@ export default function PayrollSection() {
   const [dirty, setDirty] = useState(false)
   const [pendingView, setPendingView] = useState<PayrollView | null>(null)
   const [wageDetailItem, setWageDetailItem] = useState<PayrollItem | null>(null)
-  const [paidElsewhereCodes, setPaidElsewhereCodes] = useState<string[]>([])
+  const [reservedCount, setReservedCount] = useState(0)
+  const [schedule, setSchedule] = useState<PaySchedule>()
+  const [reviewChanges, setReviewChanges] = useState<string[]>([])
   const [revisionOpen, setRevisionOpen] = useState(false)
   const [revisionReason, setRevisionReason] = useState('')
   const [revisions, setRevisions] = useState<PayrollRevision[]>([])
@@ -95,9 +93,33 @@ export default function PayrollSection() {
   const groupLabel = enrolledView ? 'เข้า สปส.' : 'ไม่เข้า สปส.'
   const payrollType = enrolledView ? 'permanent' : 'monthly_uninsured'
   const loadVersion = useRef(0)
+  const tableDrag = useRef<{ pointerId: number; startX: number; scrollLeft: number } | null>(null)
+
+  const startTableDrag = (event: PointerEvent<HTMLDivElement>) => {
+    const table = event.currentTarget
+    if (event.pointerType !== 'mouse' || event.button !== 0 || table.scrollWidth <= table.clientWidth) return
+    if (!(event.target instanceof Element) || !event.target.closest('table')
+      || event.target.closest('button, input, select, textarea, a, label, [contenteditable]')) return
+    event.preventDefault()
+    tableDrag.current = { pointerId: event.pointerId, startX: event.clientX, scrollLeft: table.scrollLeft }
+    table.setPointerCapture(event.pointerId)
+    table.dataset.dragging = 'true'
+  }
+
+  const moveTableDrag = (event: PointerEvent<HTMLDivElement>) => {
+    const drag = tableDrag.current
+    if (drag?.pointerId !== event.pointerId) return
+    event.currentTarget.scrollLeft = drag.scrollLeft - (event.clientX - drag.startX)
+  }
+
+  const endTableDrag = (event: PointerEvent<HTMLDivElement>) => {
+    if (tableDrag.current?.pointerId !== event.pointerId) return
+    tableDrag.current = null
+    delete event.currentTarget.dataset.dragging
+  }
+
   const groupItems = useMemo(() => monthlyPayrollGroup(items, enrolledView), [items, enrolledView])
   const company = companies.find((c) => c.id === companyId)
-  const ewfEnabled = company?.ewf_enabled !== false
   const locked = run?.status === 'confirmed'
 
   useEffect(() => {
@@ -105,134 +127,44 @@ export default function PayrollSection() {
   }, [])
 
   const load = useCallback(async () => {
-    if (!companyId) return
+    if (!company || (activeView !== 'payroll' && activeView !== 'uninsured' && activeView !== 'history')) return
     const version = ++loadVersion.current
-    setLoading(true); setMessage(''); setItems([]); setRun(null); setDirty(false); setPaidElsewhereCodes([])
+    setLoading(true); setMessage(''); setItems([]); setRun(null); setDirty(false); setReviewChanges([]); setReservedCount(0)
     try {
-      const payrollEmployees = await fetchPayrollEmployees(companyId)
-      const monthEnd = `${month}-${new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate()}`
-      const [savedRun, otherRun, historyRows, socialSecuritySettings, monthlyWages] = await Promise.all([
-        fetchPayrollRun(month, companyId, payrollType), fetchPayrollRun(month, companyId, enrolledView ? 'monthly_uninsured' : 'permanent'), fetchPayrollHistory(companyId), fetchSocialSecuritySettings(), fetchMonthlyWageSummaries(month, payrollEmployees),
+      if (activeView === 'history') {
+        const historyRows = await fetchPayrollHistory(company.id)
+        if (version === loadVersion.current) setHistory(historyRows)
+        return
+      }
+      const [savedRun, historyRows, schedules, holidays] = await Promise.all([
+        fetchPayrollRun(month, company.id, payrollType), fetchPayrollHistory(company.id), fetchPaySchedules(company.id), fetchPayHolidays(month),
       ])
-      const paidElsewhere = new Set(otherRun?.status === 'confirmed' ? (otherRun.items || []).map(item => item.employee_id) : [])
-      const employees = payrollEmployees.filter(employee => (monthlyWages[employee.id]?.calendarDays || 0) > 0
-        && isEmployeeSocialSecurityEnabled(employee) === enrolledView && !paidElsewhere.has(employee.id)
-        && (!employee.hire_date || employee.hire_date <= monthEnd) && (!employee.contract_end_date || employee.contract_end_date >= `${month}-01`))
-      const [leaveMap, overtimeByEmployee, revisionRows] = await Promise.all([
-        fetchPayrollLeaveDeductions(month, employees), fetchPayrollOvertime(month, employees, 'permanent'), savedRun ? fetchPayrollRevisions(savedRun.id) : Promise.resolve([]),
+      const defaultSchedule = schedules.find(row => row.id === DEFAULT_PAY_SCHEDULE_ID)
+      if (!defaultSchedule && savedRun?.status !== 'confirmed') throw new Error('ไม่พบรอบจ่ายรายเดือนเริ่มต้น')
+      const start = `${month}-01`
+      const end = lastDateOfMonth(month)
+      const date = savedRun?.payment_date || (defaultSchedule && schedulePeriods(defaultSchedule, month, holidays).find(period => period.start === start && period.end === end)?.paymentDate) || end
+      const [result, revisionRows] = await Promise.all([
+        savedRun?.status === 'confirmed'
+          ? Promise.resolve({ items: savedRun.items || [], reservedCount: 0 })
+          : buildScheduledPayroll(company, payrollType, defaultSchedule!, { start, end, paymentDate: date }, savedRun),
+        savedRun ? fetchPayrollRevisions(savedRun.id) : Promise.resolve([]),
       ])
       if (version !== loadVersion.current) return
-      setPaidElsewhereCodes(payrollEmployees.filter(employee => employee.contract_type !== 'daily' && isEmployeeSocialSecurityEnabled(employee) === enrolledView && paidElsewhere.has(employee.id)).map(employee => employee.employee_code))
-      setHistory(historyRows)
+      setSchedule(defaultSchedule)
       setRun(savedRun)
+      setHistory(historyRows)
       setRevisions(revisionRows)
-      setPaymentDate(savedRun?.payment_date || `${month}-${new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate()}`)
-      const newEmployeeItem = (employee: HREmployee): PayrollItem => ({
-        employee_id: employee.id, employee_code: employee.employee_code,
-        employee_name: employeeFullName(employee),
-        employee_nickname: employee.nickname || null,
-        department_position: [employee.department?.name, employee.position?.name].filter(Boolean).join(' / '),
-        pay_type: 'permanent' as const,
-        social_security_enabled: isEmployeeSocialSecurityEnabled(employee),
-        monthly_rate: monthlyWages[employee.id]?.monthlyRate || 0, monthly_payable_days: monthlyWages[employee.id]?.payableDays || 0, monthly_wage_details: monthlyWages[employee.id]?.details || [],
-        base_salary: monthlyWages[employee.id]?.baseSalary || 0, position_allowance: monthlyWages[employee.id]?.positionAllowance || 0,
-        ot_normal_hours: overtimeByEmployee[employee.id]?.normalHours || 0,
-        ot_holiday_hours: overtimeByEmployee[employee.id]?.holidayHours || 0,
-        overtime_pay: overtimeByEmployee[employee.id]?.overtimePay || 0,
-        personal_tax: Number(employee.monthly_personal_tax) || 0,
-        social_security: calculateEmployeeSocialSecurity(employee, monthlyWages[employee.id]?.baseSalary || 0, socialSecuritySettings),
-        ewf: calculateEmployeeEwf(employee.employee_code, (monthlyWages[employee.id]?.baseSalary || 0) + (monthlyWages[employee.id]?.positionAllowance || 0), ewfEnabled),
-        savings: employeeSavingsForMonth(employee, historyRows, month),
-        student_loan: Number(employee.monthly_student_loan) || 0, company_loan: Number(employee.monthly_company_loan) || 0,
-        leave_deduction: leaveMap[employee.id] || 0, other_income: 0, other_deduction: 0,
-        ...employeeOpeningBalances(employee),
-      })
-      const transferItems = savedRun?.status !== 'confirmed' && otherRun?.status === 'draft'
-        ? (otherRun.items || []).filter(item => employees.some(employee => employee.id === item.employee_id) && !(savedRun?.items || []).some(saved => saved.employee_id === item.employee_id)) : []
-      const sourceItems = [...(savedRun?.items || []), ...transferItems]
-      if (sourceItems.length) {
-        const employeesById = new Map(employees.map((employee) => [employee.id, employee]))
-        const refreshedItems: PayrollItem[] = sourceItems
-          .filter(item => item.pay_type !== 'daily' && (savedRun?.status === 'confirmed' || (!payrollEmployees.some(employee => employee.id === item.employee_id) || employees.some(employee => employee.id === item.employee_id))))
-          .map((item) => {
-          const employee = employeesById.get(item.employee_id)
-          const savedBaseSalary = Number(item.base_salary)
-          const savedPositionAllowance = Number(item.position_allowance)
-          const wage = employee ? monthlyWages[employee.id] : undefined
-          // Draft payroll must follow the employee's latest salary settings.
-          // Confirmed runs remain immutable snapshots for payroll history.
-          const baseSalary = savedRun?.status === 'confirmed' || !employee
-            ? savedBaseSalary
-            : wage?.baseSalary || 0
-          const positionAllowance = savedRun?.status === 'confirmed' || !employee
-            ? savedPositionAllowance
-            : wage?.positionAllowance || 0
-          const savedOpeningBalances = {
-            income_opening_balance: Number(item.income_opening_balance),
-            personal_tax_opening_balance: Number(item.personal_tax_opening_balance),
-            social_security_opening_balance: Number(item.social_security_opening_balance),
-            ewf_opening_balance: Number(item.ewf_opening_balance),
-            student_loan_opening_balance: Number(item.student_loan_opening_balance),
-            savings_opening_balance: Number(item.savings_opening_balance),
-            company_loan_opening_balance: Number(item.company_loan_opening_balance),
-            company_loan_opening_installments: Number(item.company_loan_opening_installments),
-          }
-          const openingBalances = savedRun?.status === 'confirmed' || !employee
-            ? savedOpeningBalances
-            : employeeOpeningBalances(employee)
-          const openingBalancesChanged = savedRun?.status !== 'confirmed' && employee
-            ? Object.entries(openingBalances).some(([key, value]) => value !== savedOpeningBalances[key as keyof typeof savedOpeningBalances])
-            : false
-          const savings = savedRun?.status === 'confirmed' || !employee
-            ? Number(item.savings)
-            : employeeSavingsForMonth(employee, historyRows, month)
-          const ewf = savedRun?.status === 'confirmed'
-            ? Number(item.ewf)
-            : calculateEmployeeEwf(item.employee_code, baseSalary + positionAllowance, ewfEnabled)
-          const overtime = savedRun?.status === 'confirmed' || !employee
-            ? {
-              normalHours: Number(item.ot_normal_hours) || 0,
-              holidayHours: Number(item.ot_holiday_hours) || 0,
-              overtimePay: Number(item.overtime_pay) || 0,
-            }
-            : overtimeByEmployee[item.employee_id] || { normalHours: 0, holidayHours: 0, overtimePay: 0 }
-          const leaveDeduction = resolvePayrollLeaveDeduction(savedRun?.status === 'confirmed' ? 'confirmed' : 'draft', item.leave_deduction, leaveMap[item.employee_id])
-          const enrollment = savedRun?.status === 'confirmed' || !employee ? item.social_security_enabled : isEmployeeSocialSecurityEnabled(employee)
-          const socialSecurity = savedRun?.status === 'confirmed' || !employee
-            ? Number(item.social_security)
-            : calculateEmployeeSocialSecurity(employee, baseSalary, socialSecuritySettings)
-          const monthlyMetadata = savedRun?.status === 'confirmed' || !wage
-            ? { monthly_rate: item.monthly_rate, monthly_payable_days: item.monthly_payable_days, monthly_wage_details: item.monthly_wage_details }
-            : { monthly_rate: wage.monthlyRate, monthly_payable_days: wage.payableDays, monthly_wage_details: wage.details }
-          const payrollInputsChanged = openingBalancesChanged || leaveDeduction.changed
-            || (savedRun?.status !== 'confirmed' && (
-              JSON.stringify(monthlyMetadata.monthly_wage_details) !== JSON.stringify(item.monthly_wage_details)
-              || baseSalary !== savedBaseSalary
-              || positionAllowance !== savedPositionAllowance
-              || enrollment !== item.social_security_enabled
-              || socialSecurity !== Number(item.social_security)
-              || savings !== Number(item.savings)
-              || ewf !== Number(item.ewf)
-              || overtime.normalHours !== Number(item.ot_normal_hours || 0)
-              || overtime.holidayHours !== Number(item.ot_holiday_hours || 0)
-              || overtime.overtimePay !== Number(item.overtime_pay || 0)
-            ))
-          return { ...item, ...monthlyMetadata, employee_name: employee ? employeeFullName(employee) : item.employee_name, employee_nickname: item.employee_nickname || employee?.nickname || null, base_salary: baseSalary, position_allowance: positionAllowance, ot_normal_hours: overtime.normalHours, ot_holiday_hours: overtime.holidayHours, overtime_pay: overtime.overtimePay, personal_tax: Number(item.personal_tax), social_security_enabled: enrollment, social_security: socialSecurity, ewf, savings, student_loan: Number(item.student_loan), company_loan: Number(item.company_loan), leave_deduction: leaveDeduction.amount, other_income: Number(item.other_income), other_deduction: Number(item.other_deduction), ...openingBalances, reviewed_at: payrollInputsChanged ? null : item.reviewed_at, reviewed_by: payrollInputsChanged ? null : item.reviewed_by }
-          })
-        if (savedRun?.status !== 'confirmed') {
-          setItems(sortPayrollItems(appendMissingMonthlyEmployees(refreshedItems, employees, newEmployeeItem)))
-        } else {
-          setItems(sortPayrollItems(refreshedItems))
-        }
-      }
-      else if (!savedRun || savedRun.status === 'draft') setItems(sortPayrollItems(employees.map(newEmployeeItem)))
-      else {
-        setItems([])
-        setMessage(`ไม่พบข้อมูลเงินเดือนที่บันทึกไว้สำหรับ${monthLabel(month)}`)
-      }
-    } catch (e) { if (version === loadVersion.current) setMessage(e instanceof Error ? e.message : 'โหลดข้อมูลเงินเดือนไม่สำเร็จ') }
-    finally { if (version === loadVersion.current) setLoading(false) }
-  }, [companyId, ewfEnabled, month, payrollType, enrolledView])
+      setPaymentDate(date)
+      setItems(sortPayrollItems(result.items))
+      setReservedCount(result.reservedCount)
+      if (savedRun?.status === 'draft') setReviewChanges(payrollDraftChanges(savedRun.items || [], result.items, true))
+    } catch (error) {
+      if (version === loadVersion.current) setMessage(error instanceof Error ? error.message : 'โหลดข้อมูลเงินเดือนไม่สำเร็จ')
+    } finally {
+      if (version === loadVersion.current) setLoading(false)
+    }
+  }, [activeView, company, month, payrollType])
   useEffect(() => { load() }, [load])
 
   const totals = useMemo(() => groupItems.reduce((sum, item) => { const c = calc(item); return { salary: sum.salary + c.gross, overtime: sum.overtime + item.overtime_pay, tax: sum.tax + item.personal_tax, social: sum.social + item.social_security, ewf: sum.ewf + item.ewf, savings: sum.savings + item.savings, student: sum.student + item.student_loan, companyLoan: sum.companyLoan + item.company_loan, leave: sum.leave + item.leave_deduction, net: sum.net + c.net } }, { salary: 0, overtime: 0, tax: 0, social: 0, ewf: 0, savings: 0, student: 0, companyLoan: 0, leave: 0, net: 0 }), [groupItems])
@@ -269,9 +201,14 @@ export default function PayrollSection() {
     if (dirty) { setPendingView(next); setPendingAction('switch'); return }
     setActiveView(next); setEmployeeSearch('')
   }
-  const update = (employeeId: string, key: keyof PayrollItem, value: number) => {
+  const update = (employeeId: string, key: Parameters<typeof setPeriodManualAmount>[1], value: number) => {
     setDirty(true)
-    setItems(rows => rows.map(row => row.employee_id === employeeId ? { ...row, [key]: value, reviewed_at: null, reviewed_by: null } : row))
+    setItems(rows => rows.map(row => row.employee_id === employeeId ? setPeriodManualAmount(row, key, value) : row))
+  }
+  const updatePaymentDate = (date: string) => {
+    setPaymentDate(date)
+    setDirty(true)
+    setItems(rows => rows.map(row => ({ ...row, reviewed_at: null, reviewed_by: null })))
   }
   const save = async (confirm: boolean, approved = false) => {
     if (!company || loading || saving) return
@@ -283,38 +220,25 @@ export default function PayrollSection() {
     setPendingAction(null)
     setSaving(true)
     try {
+      let itemsToSave = items
       if (confirm) {
-        const employees = await fetchPayrollEmployees(companyId)
-        const [currentLeave, settings, currentWages] = await Promise.all([fetchPayrollLeaveDeductions(month, employees), fetchSocialSecuritySettings(), fetchMonthlyWageSummaries(month, employees)])
-        const employeesById = new Map(employees.map(employee => [employee.id, employee]))
-        if (items.some(item => { const employee = employeesById.get(item.employee_id); return employee && isEmployeeSocialSecurityEnabled(employee) !== enrolledView })) {
-          setMessage('มีพนักงานเปลี่ยนกลุ่ม สปส. กรุณากดโหลดข้อมูลใหม่ก่อนยืนยันกลุ่มนี้')
+        if (!schedule?.is_active) throw new Error('รอบจ่ายรายเดือนนี้ปิดใช้งาน')
+        const fresh = await buildScheduledPayroll(company, payrollType, schedule, {
+          start: `${month}-01`, end: lastDateOfMonth(month), paymentDate,
+        }, { ...run, status: 'draft', items } as PayrollRun)
+        const changes = payrollDraftChanges(items, fresh.items)
+        if (changes.length || !fresh.items.length || fresh.items.some(item => !item.reviewed_at)) {
+          setItems(fresh.items)
+          setReservedCount(fresh.reservedCount)
+          setReviewChanges(changes)
+          setDirty(true)
+          setMessage('ยังไม่ยืนยันยอด กรุณาตรวจสอบสลิปที่มีการเปลี่ยนแปลง')
           return
         }
-        let changed = false
-        const refreshed = items.map((item) => {
-          const deduction = resolvePayrollLeaveDeduction('draft', item.leave_deduction, currentLeave[item.employee_id])
-          const employee = employeesById.get(item.employee_id)
-          const enrollment = employee ? isEmployeeSocialSecurityEnabled(employee) : item.social_security_enabled
-          const wage = employee ? currentWages[employee.id] : undefined
-          if (wage && !wage.calendarDays) throw new Error('ช่วงค่าจ้างเปลี่ยนแล้ว กรุณาโหลดข้อมูลใหม่ก่อนยืนยัน')
-          const baseSalary = wage?.baseSalary ?? item.base_salary
-          const allowance = wage?.positionAllowance ?? item.position_allowance
-          const metadata = wage ? { monthly_rate: wage.monthlyRate, monthly_payable_days: wage.payableDays, monthly_wage_details: wage.details } : {}
-          const ewf = employee ? calculateEmployeeEwf(employee.employee_code, baseSalary + allowance, ewfEnabled) : item.ewf
-          const social = employee ? calculateEmployeeSocialSecurity(employee, baseSalary, settings) : item.social_security
-          if (!deduction.changed && enrollment === item.social_security_enabled && social === item.social_security && baseSalary === item.base_salary && allowance === item.position_allowance && ewf === item.ewf && (!wage || JSON.stringify(wage.details) === JSON.stringify(item.monthly_wage_details))) return item
-          changed = true
-          return { ...item, ...metadata, base_salary: baseSalary, position_allowance: allowance, ewf, social_security_enabled: enrollment, social_security: social, leave_deduction: deduction.amount, reviewed_at: null, reviewed_by: null }
-        })
-        if (changed) {
-          setItems(refreshed)
-          setMessage('ข้อมูลค่าจ้าง การลา หรือประกันสังคมเปลี่ยนแปลง อัปเดตแล้ว กรุณาตรวจสอบสลิปที่เปลี่ยนแปลงก่อนยืนยันกลุ่มนี้อีกครั้ง')
-          return
-        }
+        itemsToSave = fresh.items
       }
-      const saved = await savePayrollRun({ expectedVersion: run?.version || 0, month, company, paymentDate, items, confirm, payrollType, userId: user?.id })
-      setDirty(false); setRun(saved); setItems(sortPayrollItems(saved.items || items))
+      const saved = await savePayrollRun({ expectedVersion: run?.version || 0, month, company, paymentDate, items: itemsToSave, confirm, payrollType, userId: user?.id })
+      setDirty(false); setRun(saved); setItems(sortPayrollItems(saved.items || itemsToSave)); setReviewChanges([])
       setMessage(confirm ? 'ยืนยันยอดเงินเดือนเรียบร้อย' : 'บันทึกร่างเรียบร้อย')
       setHistory(await fetchPayrollHistory(companyId))
     }
@@ -466,13 +390,18 @@ export default function PayrollSection() {
       {message && <div className="rounded-lg bg-blue-50 px-4 py-3 text-blue-700">{message}</div>}
       <div className="rounded-xl border bg-white overflow-x-auto"><table className="w-full text-sm"><thead className="bg-gray-50"><tr><th className="p-3 text-left">เดือน</th><th className="p-3 text-left">บริษัท</th><th className="p-3 text-left">ประเภท</th><th className="p-3 text-right">พนักงาน</th><th className="p-3 text-right">ยอดสุทธิ</th><th className="p-3 text-right">รายงาน</th></tr></thead><tbody>{filteredHistory.map((h) => <tr key={h.id} className="border-t"><td className="p-3">{monthLabel(h.payroll_month.slice(0, 7))}</td><td className="p-3">{h.company?.name_th}</td><td className="p-3">{h.is_adjustment ? 'ปรับส่วนต่าง' : h.payroll_type === 'daily' ? 'รายวัน' : h.payroll_type === 'monthly_uninsured' ? 'รายเดือน (ไม่เข้า สปส.)' : 'รายเดือน (เข้า สปส.)'}</td><td className="p-3 text-right">{h.items?.length || 0}</td><td className="p-3 text-right font-semibold">{fmt((h.items || []).reduce((sum, item) => sum + calc(item).net, 0))}</td><td className="p-3 text-right"><button onClick={() => exportExcel(h)} className="text-emerald-700">ดาวน์โหลด Excel</button></td></tr>)}{!loading && !filteredHistory.length && <tr><td colSpan={6} className="p-10 text-center text-gray-500">ไม่พบรายงาน</td></tr>}</tbody></table></div>
     </> : activeView === 'daily' ? <DailyPayrollSection /> : <>
-    <div className="rounded-xl border bg-white p-4 flex flex-wrap gap-3 items-end"><label className="text-sm">บริษัท<select value={companyId} disabled={saving} onChange={(e) => setCompanyId(e.target.value)} className="block mt-1 rounded-lg border px-3 py-2 min-w-72">{companies.map((c) => <option key={c.id} value={c.id}>{c.name_th}</option>)}</select></label><label className="text-sm">เดือน<input type="month" value={month} disabled={saving} onChange={(e) => setMonth(e.target.value)} className="block mt-1 rounded-lg border px-3 py-2" /></label><label className="text-sm">วันที่จ่าย<input type="date" value={paymentDate} onChange={(e) => { setPaymentDate(e.target.value); setDirty(true) }} disabled={locked || loading || saving} className="block mt-1 rounded-lg border px-3 py-2 disabled:bg-gray-100" /></label><label className="text-sm flex-1 min-w-56 max-w-sm">ค้นหาพนักงาน<input type="search" value={employeeSearch} onChange={(e) => setEmployeeSearch(e.target.value)} placeholder="ชื่อ ชื่อเล่น หรือรหัสพนักงาน" className="block mt-1 w-full rounded-lg border px-3 py-2" /></label><span className={`rounded-full px-3 py-2 text-sm font-semibold ${locked ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>{locked ? 'ยืนยันยอดแล้ว' : `กลุ่มนี้ตรวจแล้ว ${items.filter((item) => item.reviewed_at).length}/${items.length}`}</span><div className="ml-auto flex gap-2"><button type="button" disabled={loading || saving} onClick={() => setPendingAction('reload')} className="rounded-lg border px-4 py-2">โหลดข้อมูลใหม่</button><button onClick={() => exportExcel()} disabled={loading || !groupItems.length} className="rounded-lg border border-emerald-600 px-4 py-2 text-emerald-700">ดาวน์โหลด Excel</button>{locked && <button type="button" onClick={() => { setMessage(''); setRevisionOpen(true) }} disabled={saving || loading} className="rounded-lg border border-amber-500 px-4 py-2 text-amber-700">ปรับปรุงกลุ่มนี้</button>}{locked && <button onClick={downloadAllSlipsZip} disabled={loading || zipLoading || !groupItems.length} className="rounded-lg bg-blue-600 px-4 py-2 text-white disabled:opacity-50">{zipLoading ? 'กำลังสร้าง ZIP...' : 'ดาวน์โหลด ZIP'}</button>}{!locked && <><button onClick={() => save(false)} disabled={saving || loading || !items.length} className="rounded-lg border px-4 py-2 disabled:opacity-50">บันทึกร่างกลุ่มนี้</button><button onClick={() => save(true)} disabled={saving || loading || !items.length || items.some((item) => !item.reviewed_at)} title={items.some((item) => !item.reviewed_at) ? 'ต้องตรวจสอบสลิปกลุ่มนี้ให้ครบก่อน' : undefined} className="rounded-lg bg-emerald-600 px-4 py-2 text-white disabled:opacity-50">ยืนยันกลุ่มนี้</button></>}</div></div>
+    <div className="rounded-xl border bg-white p-4 flex flex-wrap gap-3 items-end"><label className="text-sm">บริษัท<select value={companyId} disabled={saving} onChange={(e) => setCompanyId(e.target.value)} className="block mt-1 rounded-lg border px-3 py-2 min-w-72">{companies.map((c) => <option key={c.id} value={c.id}>{c.name_th}</option>)}</select></label><label className="text-sm">เดือน<input type="month" value={month} disabled={saving} onChange={(e) => setMonth(e.target.value)} className="block mt-1 rounded-lg border px-3 py-2" /></label><label className="text-sm">วันที่จ่าย<input type="date" value={paymentDate} onChange={(e) => updatePaymentDate(e.target.value)} disabled={locked || loading || saving} className="block mt-1 rounded-lg border px-3 py-2 disabled:bg-gray-100" /></label><label className="text-sm flex-1 min-w-56 max-w-sm">ค้นหาพนักงาน<input type="search" value={employeeSearch} onChange={(e) => setEmployeeSearch(e.target.value)} placeholder="ชื่อ ชื่อเล่น หรือรหัสพนักงาน" className="block mt-1 w-full rounded-lg border px-3 py-2" /></label><span className={`rounded-full px-3 py-2 text-sm font-semibold ${locked ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>{loading ? 'กำลังโหลดสถานะงวด' : locked ? 'ยืนยันยอดแล้ว' : run?.status === 'cancelled' ? 'ยกเลิกแล้ว · จัดทำใหม่ได้' : 'ร่าง · ยังไม่ยืนยันยอด'}</span><div className="ml-auto flex gap-2"><button type="button" disabled={loading || saving} onClick={() => setPendingAction('reload')} className="rounded-lg border px-4 py-2">โหลดข้อมูลใหม่</button><button onClick={() => exportExcel()} disabled={loading || !groupItems.length} className="rounded-lg border border-emerald-600 px-4 py-2 text-emerald-700">ดาวน์โหลด Excel</button>{locked && <button type="button" onClick={() => { setMessage(''); setRevisionOpen(true) }} disabled={saving || loading} className="rounded-lg border border-amber-500 px-4 py-2 text-amber-700">ปรับปรุงกลุ่มนี้</button>}{locked && <button onClick={downloadAllSlipsZip} disabled={loading || zipLoading || !groupItems.length} className="rounded-lg bg-blue-600 px-4 py-2 text-white disabled:opacity-50">{zipLoading ? 'กำลังสร้าง ZIP...' : 'ดาวน์โหลด ZIP'}</button>}{!locked && <><button onClick={() => save(false)} disabled={saving || loading || !items.length} className="rounded-lg border px-4 py-2 disabled:opacity-50">บันทึกร่างกลุ่มนี้</button><button onClick={() => save(true)} disabled={saving || loading || !items.length || items.some((item) => !item.reviewed_at)} title={items.some((item) => !item.reviewed_at) ? 'ต้องตรวจสอบสลิปกลุ่มนี้ให้ครบก่อน' : undefined} className="rounded-lg bg-emerald-600 px-4 py-2 text-white disabled:opacity-50">ยืนยันกลุ่มนี้</button></>}</div></div>
     {message && <div className="rounded-lg bg-blue-50 px-4 py-3 text-blue-700">{message}</div>}
-    <div className="text-sm text-gray-600">กลุ่ม{groupLabel} · {groupItems.length} คน · บันทึกและยืนยันแยกจากอีกกลุ่ม</div>
-    {paidElsewhereCodes.length > 0 && <p className="text-sm text-amber-700">{paidElsewhereCodes.join(', ')} ยืนยันเงินเดือนในอีกกลุ่มแล้ว จึงไม่นำมาจ่ายซ้ำ หากต้องแก้ไขให้ปรับปรุงงวดเดิมก่อน</p>}
+    <div className="text-sm text-gray-600">กลุ่ม{groupLabel} · {groupItems.length} คน {!locked && <>· ตรวจสลิปแล้ว {items.filter(item => item.reviewed_at).length}/{items.length} คน</>}</div>
+    {reviewChanges.length > 0 && <div role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+      <p className="font-medium">รายการที่เปลี่ยนและต้องตรวจสอบ</p>
+      <ul className="list-disc pl-5">{reviewChanges.map(change => <li key={change}>{change}</li>)}</ul>
+    </div>}
+    {reservedCount > 0 && <p className="text-sm text-amber-700">ข้ามสิทธิ์ค่าจ้างที่ยืนยันในงวดหรือกลุ่มอื่นแล้ว {reservedCount} วัน</p>}
     {locked && items.some(item => item.social_security_enabled == null) && <p className="text-xs text-amber-700">งวดเก่าที่ไม่มีสถานะ สปส. แยกกลุ่มตามยอดหักที่บันทึกไว้ โดยไม่ใช้สถานะปัจจุบันของพนักงาน</p>}
     <div className="grid grid-cols-2 md:grid-cols-5 xl:grid-cols-10 gap-3">{cards.map(([label, value, color]) => <div key={label} className="rounded-xl border bg-white p-4"><div className="text-xs text-gray-500">{label}</div><div className={`mt-1 text-xl font-bold ${color}`}>{fmt(value)}</div></div>)}</div>
-    <div className="rounded-xl border bg-white overflow-x-auto">{loading ? <div className="p-12 text-center">กำลังโหลด...</div> : <table className="w-full text-sm whitespace-nowrap"><thead className="bg-gray-50"><tr>{['พนักงาน','เงินเดือน','OT','ภาษี','ประกันสังคม','EWF','เงินสะสม','กยศ.','กู้บริษัทฯ','ลาเกินสิทธิ์','รายได้อื่นๆ','หักอื่นๆ','สุทธิ','สลิป'].map((h) => <th key={h} className="p-3 text-right first:text-left">{h}</th>)}</tr></thead><tbody>{visibleItems.map((item) => { const c = calc(item); const progress = financialProgress(item); return <tr key={item.employee_id} className="border-t"><td className="p-3"><div className="flex items-center gap-2"><b>{item.employee_code}</b>{locked ? <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700">ยืนยันยอดแล้ว</span> : item.reviewed_at ? <span className="rounded-full bg-blue-100 px-2 py-0.5 text-xs font-semibold text-blue-700">ตรวจสอบแล้ว</span> : null}</div><div>{item.employee_name}{item.employee_nickname?.trim() ? ` (${item.employee_nickname.trim()})` : ''}</div><div className="text-xs text-gray-500">{item.department_position}</div></td><td className="p-3 text-right">{fmt(item.base_salary + item.position_allowance)}{item.monthly_rate != null && <div className="text-xs text-gray-500">ฐาน {fmt(item.monthly_rate)} บาท/เดือน</div>}{item.monthly_payable_days != null && <button type="button" onClick={() => setWageDetailItem(item)} className="block ml-auto text-xs text-blue-700">คิดค่าจ้าง {fmt(item.monthly_payable_days)} วัน</button>}</td><td className="p-2 text-right"><div>{fmt(item.overtime_pay)}</div><div className="text-xs text-violet-600"><div>ปกติ {fmt(item.ot_normal_hours)} ชม.</div><div>วันหยุด {fmt(item.ot_holiday_hours)} ชม.</div></div></td>{(['personal_tax','social_security','ewf','savings','student_loan','company_loan','leave_deduction','other_income','other_deduction'] as const).map((key) => <td key={key} className="p-2 text-right">{key === 'ewf' ? <><div>{fmt(item.ewf)}</div><div className="text-xs text-teal-600">สะสม {fmt(progress.accumulatedEwf)}</div></> : key === 'savings' ? <><div>{fmt(item.savings)}</div><div className="text-xs text-indigo-600">สะสม {fmt(progress.accumulatedSavings)}</div></> : key === 'company_loan' ? <><div>{fmt(item.company_loan)}</div><div className="text-xs text-orange-600">เหลือ {fmt(progress.companyLoanBalance)} ({progress.companyLoanInstallments} งวด)</div></> : locked || !['personal_tax','student_loan','other_income','other_deduction'].includes(key) ? fmt(item[key]) : <input type="text" inputMode="decimal" value={item[key]} onChange={(e) => { const value = e.target.value.replace(/,/g, '').replace(/[^\d.]/g, ''); update(item.employee_id, key, Number(value) || 0) }} className="w-24 rounded border px-2 py-1 text-right" />}</td>)}<td className="p-3 text-right font-bold text-emerald-700">{fmt(c.net)}</td><td className="p-3 text-right"><div className="flex justify-end gap-2"><button onClick={() => previewSlip(item)} className="rounded-lg bg-gray-100 text-gray-700 px-3 py-2">ดู</button><button onClick={() => downloadSlip(item)} className="rounded-lg bg-blue-50 text-blue-700 px-3 py-2">ดาวน์โหลด</button></div></td></tr> })}{visibleItems.length === 0 && <tr><td colSpan={14} className="p-10 text-center text-gray-500">ไม่พบพนักงานที่ค้นหา</td></tr>}</tbody></table>}</div>
+    <div className="rounded-xl border bg-white overflow-x-auto data-[dragging=true]:cursor-grabbing"
+      onPointerDown={startTableDrag} onPointerMove={moveTableDrag} onLostPointerCapture={endTableDrag}>{loading ? <div className="p-12 text-center">กำลังโหลด...</div> : <table className="w-full text-sm whitespace-nowrap"><thead className="bg-gray-50"><tr>{['พนักงาน','เงินเดือน','OT','ภาษี','ประกันสังคม','EWF','เงินสะสม','กยศ.','กู้บริษัทฯ','ลาเกินสิทธิ์','รายได้อื่นๆ','หักอื่นๆ','สุทธิ','สลิป'].map((h) => <th key={h} className="p-3 text-right first:text-left">{h}</th>)}</tr></thead><tbody>{visibleItems.map((item) => { const c = calc(item); const progress = financialProgress(item); return <tr key={item.employee_id} className="border-t"><td className="p-3"><div className="flex items-center gap-2"><b>{item.employee_code}</b>{locked ? <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700">ยืนยันยอดแล้ว</span> : item.reviewed_at ? <span className="rounded-full bg-blue-100 px-2 py-0.5 text-xs font-semibold text-blue-700">ตรวจสอบแล้ว</span> : null}</div><div>{item.employee_name}{item.employee_nickname?.trim() ? ` (${item.employee_nickname.trim()})` : ''}</div><div className="text-xs text-gray-500">{item.department_position}</div></td><td className="p-3 text-right">{fmt(item.base_salary + item.position_allowance)}{item.monthly_rate != null && <div className="text-xs text-gray-500">ฐาน {fmt(item.monthly_rate)} บาท/เดือน</div>}{item.monthly_payable_days != null && <button type="button" onClick={() => setWageDetailItem(item)} className="block ml-auto text-xs text-blue-700">คิดค่าจ้าง {fmt(item.monthly_payable_days)} วัน</button>}</td><td className="p-2 text-right"><div>{fmt(item.overtime_pay)}</div><div className="text-xs text-violet-600"><div>ปกติ {fmt(item.ot_normal_hours)} ชม.</div><div>วันหยุด {fmt(item.ot_holiday_hours)} ชม.</div></div></td>{(['personal_tax','social_security','ewf','savings','student_loan','company_loan','leave_deduction','other_income','other_deduction'] as const).map((key) => <td key={key} className="p-2 text-right">{key === 'ewf' ? <><div>{fmt(item.ewf)}</div><div className="text-xs text-teal-600">สะสม {fmt(progress.accumulatedEwf)}</div></> : key === 'savings' ? <><div>{fmt(item.savings)}</div><div className="text-xs text-indigo-600">สะสม {fmt(progress.accumulatedSavings)}</div></> : key === 'company_loan' ? <><div>{fmt(item.company_loan)}</div><div className="text-xs text-orange-600">เหลือ {fmt(progress.companyLoanBalance)} ({progress.companyLoanInstallments} งวด)</div></> : locked || (key !== 'personal_tax' && key !== 'student_loan' && key !== 'other_income' && key !== 'other_deduction') ? fmt(item[key]) : <PayrollAmountInput value={item[key]} onChange={(amount) => update(item.employee_id, key, amount)} />}</td>)}<td className="p-3 text-right font-bold text-emerald-700">{fmt(c.net)}</td><td className="p-3 text-right"><div className="flex justify-end gap-2"><button onClick={() => previewSlip(item)} className="rounded-lg bg-gray-100 text-gray-700 px-3 py-2">ดูสลิป</button><button onClick={() => downloadSlip(item)} className="rounded-lg bg-blue-50 text-blue-700 px-3 py-2">ดาวน์โหลด</button></div></td></tr> })}{visibleItems.length === 0 && <tr><td colSpan={14} className="p-10 text-center text-gray-500">ไม่พบพนักงานที่ค้นหา</td></tr>}</tbody></table>}</div>
     {company && run?.status==='confirmed' && <PayrollPaymentsPanel company={company} run={run} items={items}/>}
     {revisions.length > 0 && <details className="rounded-xl border bg-white p-4 text-sm">
       <summary className="cursor-pointer font-medium">ประวัติก่อนปรับปรุงยอด ({revisions.length} ครั้ง)</summary>
