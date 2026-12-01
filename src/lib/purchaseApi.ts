@@ -146,7 +146,9 @@ export async function loadPRList(filters: PRListFilters = {}, includeCost = fals
     .select(includeCost ? '*, inv_pr_items(id, qty, estimated_price, last_purchase_price), inv_po(id, po_no, status)' : '*, inv_pr_items(id, qty), inv_po(id, po_no, status)')
     .order('created_at', { ascending: false })
 
-  if (filters.status && filters.status !== 'all') {
+  if (filters.status === 'active') {
+    q = q.or('status.eq.pending,and(status.eq.approved,inv_po.is.null)')
+  } else if (filters.status && filters.status !== 'all') {
     q = q.eq('status', filters.status)
   }
   if (filters.search) {
@@ -307,7 +309,9 @@ export async function loadPOList(filters: POListFilters = {}, includeCost = fals
       : 'id, po_no, pr_id, status, supplier_id, supplier_name, created_by, ordered_by, ordered_at, expected_arrival_date, note, intl_shipping_method, intl_shipping_cost, intl_shipping_cost_thb, intl_shipping_currency, intl_exchange_rate, intl_shipping_weight, intl_shipping_cbm, created_at, updated_at, inv_pr(pr_no, pr_type), inv_po_items(id, qty)')
     .order('created_at', { ascending: false })
 
-  if (filters.status && filters.status !== 'all') {
+  if (filters.status === 'active') {
+    q = q.in('status', ['open', 'ordered', 'partial'])
+  } else if (filters.status && filters.status !== 'all') {
     q = q.eq('status', filters.status)
   }
   if (filters.search) {

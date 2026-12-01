@@ -29,7 +29,6 @@ import {
   type POCostCorrectionHistory,
 } from '../lib/purchaseApi'
 import { getPublicUrl } from '../lib/qcApi'
-import { localISODate } from '../lib/localDate'
 import ZoomImage from '../components/ui/ZoomImage'
 
 const STATUS_MAP: Record<string, { label: string; color: string }> = {
@@ -65,11 +64,11 @@ export default function PurchasePO() {
   // list
   const [pos, setPos] = useState<InventoryPO[]>([])
   const [loading, setLoading] = useState(true)
-  const [statusFilter, setStatusFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.has('search') ? 'all' : 'active')
   const [typeFilter, setTypeFilter] = useState('all')
   const [search, setSearch] = useState('')
-  const [dateFrom, setDateFrom] = useState(() => searchParams.has('search') ? '' : localISODate())
-  const [dateTo, setDateTo] = useState(() => searchParams.has('search') ? '' : localISODate())
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
 
   // create from PR
   const [availablePRs, setAvailablePRs] = useState<InventoryPR[]>([])
@@ -630,6 +629,7 @@ export default function PurchasePO() {
   )
 
   const statusTabs = [
+    { key: 'active', label: 'งานค้าง' },
     { key: 'all', label: 'ทั้งหมด' },
     { key: 'open', label: 'เปิด' },
     { key: 'ordered', label: 'สั่งซื้อแล้ว' },

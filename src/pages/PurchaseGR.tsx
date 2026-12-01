@@ -1157,7 +1157,7 @@ export default function PurchaseGR() {
               className={`px-2 py-2 border rounded-lg text-sm focus:outline-none ${
                 embedDark ? 'border-slate-600 bg-slate-900/80 text-white' : 'text-black'
               }`}
-              title="ตั้งแต่วันที่"
+              title="วันที่สร้างใบรับสินค้า ตั้งแต่"
             />
             <span className={`text-sm ${embedDark ? 'text-gray-500' : 'text-gray-400'}`}>-</span>
             <input
@@ -1167,7 +1167,7 @@ export default function PurchaseGR() {
               className={`px-2 py-2 border rounded-lg text-sm focus:outline-none ${
                 embedDark ? 'border-slate-600 bg-slate-900/80 text-white' : 'text-black'
               }`}
-              title="ถึงวันที่"
+              title="วันที่สร้างใบรับสินค้า ถึง"
             />
           </div>
         </div>
@@ -1237,7 +1237,7 @@ export default function PurchaseGR() {
               className={`flex-1 md:flex-none px-2 py-2 border rounded-lg text-sm focus:outline-none ${
                 embedDark ? 'border-slate-600 bg-slate-900/80 text-white' : 'text-black'
               }`}
-              title="ตั้งแต่วันที่"
+              title="วันที่สร้างใบรับสินค้า ตั้งแต่"
             />
             <span className={`text-sm ${embedDark ? 'text-gray-500' : 'text-gray-400'}`}>-</span>
             <input
@@ -1247,7 +1247,7 @@ export default function PurchaseGR() {
               className={`flex-1 md:flex-none px-2 py-2 border rounded-lg text-sm focus:outline-none ${
                 embedDark ? 'border-slate-600 bg-slate-900/80 text-white' : 'text-black'
               }`}
-              title="ถึงวันที่"
+              title="วันที่สร้างใบรับสินค้า ถึง"
             />
           </div>
         </div>

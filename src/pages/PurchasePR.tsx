@@ -75,10 +75,9 @@ export default function PurchasePR({ fixedPrType, hideCreate = false }: { fixedP
   const [pendingPOByProduct, setPendingPOByProduct] = useState<Record<string, PendingPOProductInfo>>({})
   const [activePRByProduct, setActivePRByProduct] = useState<Record<string, ActivePRProductInfo>>({})
   const [loading, setLoading] = useState(true)
-  const [statusFilter, setStatusFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState(() => fixedPrType ? 'all' : 'active')
   const [typeFilter, setTypeFilter] = useState('all')
   const [search, setSearch] = useState('')
-  // Keep the initial list unfiltered so it matches the PR notification count.
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
 
@@ -652,6 +651,7 @@ export default function PurchasePR({ fixedPrType, hideCreate = false }: { fixedP
   }
 
   const statusTabs = [
+    { key: 'active', label: 'งานค้าง' },
     { key: 'all', label: 'ทั้งหมด' },
     { key: 'pending', label: 'รออนุมัติ' },
     { key: 'approved', label: 'อนุมัติแล้ว' },
