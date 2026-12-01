@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { HRCompany } from '../types'
 import type { PayrollItem, PayrollRun } from './payrollApi'
-import { buildScheduledPayroll, payrollDraftChanges, payrollFinancialYtd, setPeriodManualAmount } from './payrollPaymentApi'
+import { buildScheduledPayroll, findOverlappingPayrollDrafts, payrollDraftChanges, payrollFinancialYtd, setPeriodManualAmount } from './payrollPaymentApi'
 import { DEFAULT_PAY_SCHEDULE_ID, type PaySchedule } from './payrollSchedule'
 
 vi.mock('./supabase', () => ({
@@ -85,5 +85,26 @@ describe('scheduled slip cumulative income', () => {
         allocation_key: 'previous-slip:2026-11-01', amounts: { base_salary: 7933.33 } },
     ]).mockResolvedValueOnce([historical])
     expect((await payrollFinancialYtd(company.id, current, '2026-11', true)).income).toBeCloseTo(16433.33)
+  })
+})
+
+describe('overlapping payroll drafts', () => {
+  const firstHalf = { start: '2026-11-01', end: '2026-11-15', paymentDate: '2026-11-15' }
+  const current = { employee_id: 'employee-24', earning_dates: ['2026-11-02', '2026-11-03', '2026-11-05'] } as PayrollItem
+  const previous = { employee_id: current.employee_id, employee_code: 'EMP00024', base_salary: 10200 } as PayrollItem
+  const draft = { id: 'old-draft', company_id: company.id, payroll_month: '2026-11-01', payroll_type: 'monthly_uninsured',
+    status: 'draft', items: [previous] } as PayrollRun
+
+  it('finds a legacy full-month draft and reports only the shared days', () => {
+    expect(findOverlappingPayrollDrafts([draft], company.id, 'monthly_uninsured', 'twice-monthly', firstHalf, undefined, [current]))
+      .toEqual([{ draft, start: '2026-11-01', end: '2026-11-30', overlaps: [{ item: previous, ranges: [
+        { start: '2026-11-02', end: '2026-11-03' }, { start: '2026-11-05', end: '2026-11-05' },
+      ] }] }])
+  })
+
+  it('ignores the current draft, another company, cancelled records and disjoint dates', () => {
+    const history: PayrollRun[] = [{ ...draft, id: 'current' }, { ...draft, company_id: 'other' },
+      { ...draft, status: 'cancelled' }, { ...draft, items: [{ ...previous, earning_dates: ['2026-11-16'] }] }]
+    expect(findOverlappingPayrollDrafts(history, company.id, 'monthly_uninsured', 'twice-monthly', firstHalf, 'current', [current])).toEqual([])
   })
 })

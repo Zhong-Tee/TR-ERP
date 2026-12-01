@@ -103,6 +103,51 @@ function payrollItemDates(item: PayrollItem): string[] {
   return (item.monthly_wage_details || []).flatMap(detail => daysBetween(detail.startDate, detail.endDate))
 }
 
+export function findOverlappingPayrollDrafts(
+  history: PayrollRun[],
+  companyId: string,
+  kind: PayrollType,
+  scheduleId: string | null,
+  period: PayPeriod,
+  currentRunId: string | undefined,
+  items: PayrollItem[],
+) {
+  if (kind === 'daily') return []
+
+  const claimDates = (item: PayrollItem, start: string, end: string) => {
+    if (Array.isArray(item.earning_dates)) return item.earning_dates
+    const details = payrollItemDates(item)
+    return details.length ? details : daysBetween(start, end)
+  }
+  const currentDates = new Map(items.map(item => [item.employee_id, new Set(claimDates(item, period.start, period.end))]))
+
+  return history.flatMap(draft => {
+    if (draft.company_id !== companyId || draft.status !== 'draft' || draft.id === currentRunId
+      || (draft.payroll_type !== 'permanent' && draft.payroll_type !== 'monthly_uninsured')) return []
+    const start = draft.period_start || draft.payroll_month
+    const end = draft.period_end || lastDateOfMonth(draft.payroll_month.slice(0, 7))
+    if (start > period.end || end < period.start) return []
+    // The database handles transfers between the two default monthly groups.
+    if (!scheduleId && !draft.schedule_id && draft.payroll_type !== kind && draft.payroll_month === period.start) return []
+
+    const overlaps = (draft.items || []).flatMap(item => {
+      const dates = currentDates.get(item.employee_id)
+      if (!dates) return []
+      const overlap = [...new Set(claimDates(item, start, end).filter(date => dates.has(date)))].sort()
+      if (!overlap.length) return []
+      const ranges: { start: string; end: string }[] = []
+      for (const date of overlap) {
+        const previous = ranges.at(-1)
+        if (previous && shiftDate(previous.end, 1) === date) previous.end = date
+        else ranges.push({ start: date, end: date })
+      }
+      return [{ item, ranges }]
+    })
+
+    return overlaps.length ? [{ draft, start, end, overlaps }] : []
+  })
+}
+
 export function payrollReviewChanges(before: PayrollItem, after: PayrollItem): string[] {
   const changes: string[] = []
   for (const key of Object.keys(reviewLabels) as (keyof typeof reviewLabels)[]) {

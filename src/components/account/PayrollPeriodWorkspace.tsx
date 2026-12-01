@@ -6,7 +6,7 @@ import Modal from '../ui/Modal'
 import { useAuthContext } from '../../contexts/AuthContext'
 import type { HRCompany } from '../../types'
 import { fetchHRCompanies, savePayrollRun, type PayrollItem, type PayrollRun, type PayrollType } from '../../lib/payrollApi'
-import { buildScheduledPayroll, changePayrollRun, fetchPayHolidays, fetchPaySchedules, fetchPeriodHistory, fetchPeriodRun, isDefaultMonthlyPeriod, payrollDraftChanges, payrollFinancialYtd, setPeriodManualAmount } from '../../lib/payrollPaymentApi'
+import { buildScheduledPayroll, changePayrollRun, fetchPayHolidays, fetchPaySchedules, fetchPeriodHistory, fetchPeriodRun, findOverlappingPayrollDrafts, isDefaultMonthlyPeriod, payrollDraftChanges, payrollFinancialYtd, setPeriodManualAmount } from '../../lib/payrollPaymentApi'
 import { DEFAULT_PAY_SCHEDULE_ID, lastDateOfMonth, payrollAmounts, periodClosed, schedulePeriods, type PayPeriod, type PaySchedule } from '../../lib/payrollSchedule'
 import PayrollPaymentsPanel from './PayrollPaymentsPanel'
 import PayrollSlipPDF from './pdf/PayrollSlipPDF'
@@ -120,6 +120,19 @@ export default function PayrollPeriodWorkspace() {
     : []
   const totals=items.reduce((sum,item)=>({income:sum.income+payrollAmounts(item).income,deduction:sum.deduction+payrollAmounts(item).deduction,net:sum.net+payrollAmounts(item).net}),{income:0,deduction:0,net:0})
   const guardSelect=()=>{if(dirty){setMessage('มีการแก้ไขที่ยังไม่บันทึก กรุณาบันทึกร่าง หรือกดโหลดใหม่เพื่อยืนยันการทิ้งข้อมูลก่อนเปลี่ยนงวด');return false}return true}
+  const openHistoryRun = (row: PayrollRun) => {
+    if (!guardSelect()) return
+    const start = row.period_start || row.payroll_month
+    const end = row.period_end || lastDateOfMonth(row.payroll_month.slice(0, 7))
+    const paymentDate = row.payment_date || lastDateOfMonth(row.payroll_month.slice(0, 7))
+    setKind(row.payroll_type || 'permanent')
+    setSelection({ scheduleId: row.schedule_id || DEFAULT_PAY_SCHEDULE_ID, month: end.slice(0, 7),
+      key: periodKey({ start, end, paymentDate }), start, end, pay: paymentDate })
+  }
+  const overlappingDrafts = !locked && !loading && selected && schedule
+    ? findOverlappingPayrollDrafts(history, companyId, kind, legacy ? null : schedule.id, selected, run?.id, items)
+    : []
+
   return <div className="space-y-4">
     <div className="rounded-xl border bg-white p-4"><h2 className="font-semibold">จัดทำตามรอบจ่ายและบันทึกผลการจ่าย</h2><p className="mt-1 text-sm text-gray-600">สิทธิ์ค่าจ้างอ้างอิงวันที่ 1–สิ้นเดือนจริง รอบจ่ายแบ่งช่วงวัน ยืนยันยอดเป็นการกันรายการไว้ ส่วนจ่ายแล้วบันทึกหลังตรวจหลักฐานจริง</p>
       <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-4"><label className="text-sm">บริษัท<select value={companyId} disabled={saving} onChange={event=>{if(guardSelect()){setCompanyId(event.target.value);setSelection({...selection,scheduleId:DEFAULT_PAY_SCHEDULE_ID,key:''})}}} className={field}>{companies.map(row=><option key={row.id} value={row.id}>{row.name_th}</option>)}</select></label>
@@ -131,6 +144,23 @@ export default function PayrollPeriodWorkspace() {
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><div className="text-sm"><b>{loading?'กำลังโหลดสถานะงวด':run?.status==='cancelled'?'ยกเลิกแล้ว / จัดทำใหม่ได้':locked?'ยืนยันยอดแล้ว':'ร่าง · ยังไม่ยืนยันยอด'}</b>{!locked&&<p>ตรวจสลิปแล้ว {items.filter(item=>item.reviewed_at).length}/{items.length} คน</p>}{paymentDate!==payDate&&<p>วันที่จ่ายที่บันทึกไว้ {paymentDate}</p>}{!closed&&!locked&&<p className="text-amber-700">ยังไม่ปิดงวด: {end} เวลา {schedule?.cutoff_time?.slice(0,5)} น.</p>}</div><div className="flex flex-wrap gap-2"><button type="button" disabled={saving||loading} onClick={()=>setAction('reload')} className="rounded-lg border px-3 py-2">โหลดใหม่</button><button type="button" disabled={saving||!items.length} onClick={exportExcel} className="rounded-lg border px-3 py-2">Excel</button><button type="button" disabled={saving||!items.length} onClick={()=>void downloadZip()} className="rounded-lg border px-3 py-2">ZIP สลิป</button>{!locked?<><button type="button" disabled={saving||loading||!schedule?.is_active} onClick={()=>void save(false)} className="rounded-lg border px-3 py-2">บันทึกร่าง</button><button type="button" disabled={saving||loading||!closed||!items.length||items.some(item=>!item.reviewed_at)||!schedule?.is_active} onClick={()=>void save(true)} className="rounded-lg bg-emerald-600 px-3 py-2 text-white disabled:opacity-50">ยืนยันยอด / รอจ่าย</button></>:<button type="button" disabled={saving} onClick={()=>{setReason('');setAction('reopen')}} className="rounded-lg border border-amber-500 px-3 py-2 text-amber-800">เปิดปรับปรุงที่ยังไม่จ่าย</button>}{run&&run.status!=='cancelled'&&<button type="button" disabled={saving} onClick={()=>{setReason('');setAction('cancel')}} className="rounded-lg border border-red-300 px-3 py-2 text-red-700">ยกเลิกงวดที่ยังไม่จ่าย</button>}</div></div>
     </div>
     {message&&<p className="rounded-lg bg-blue-50 p-3 text-sm text-blue-800">{message}</p>}
+    {overlappingDrafts.length > 0 && <section className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+      <h3 className="font-semibold">พบงวดร่างซ้อนช่วงวัน</h3>
+      <p>ตรวจร่างเดิมก่อนยืนยันงวดนี้</p>
+      <ul className="mt-2 space-y-3">
+        {overlappingDrafts.map(({ draft, start, end, overlaps }) => <li key={draft.id} className="rounded border border-amber-200 bg-white p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-medium">{start} – {end} · {draft.schedule_snapshot?.name || 'รายเดือนเดิม'} · {draft.payroll_type === 'monthly_uninsured' ? 'ไม่เข้า สปส.' : 'เข้า สปส.'}</div>
+            <button type="button" disabled={saving} onClick={() => openHistoryRun(draft)} className="rounded border border-amber-400 px-3 py-1">เปิดร่างที่ซ้อน</button>
+          </div>
+          <ul className="mt-2 list-disc pl-5">
+            {overlaps.map(({ item, ranges }) => <li key={item.employee_id}>
+              {item.employee_code} {item.employee_name} · วันที่ซ้อน {ranges.map(({ start, end }) => start === end ? start : `${start} – ${end}`).join(', ')} · สุทธิในร่างเดิม {fmt(payrollAmounts(item).net)} บาท
+            </li>)}
+          </ul>
+        </li>)}
+      </ul>
+    </section>}
     {removedDraftItems.length > 0 && <section className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
       <h3 className="font-semibold">รายการในร่างเดิมที่ไม่อยู่ในตารางล่าสุด</h3>
       <p>หากบันทึกร่าง รายการด้านล่างจะถูกนำออกจากงวดนี้ กรุณาตรวจรอบจ่ายของแต่ละคนก่อนบันทึก</p>
@@ -152,7 +182,7 @@ export default function PayrollPeriodWorkspace() {
       <button type="button" disabled={saving} onClick={()=>void openPreview(item)} className="rounded border px-3 py-2">ดูสลิป</button>
     </div></td></tr>)}{!shown.length&&<tr><td colSpan={16} className="p-8 text-center text-gray-500">ไม่พบสิทธิ์ค่าจ้างในรอบนี้ ตรวจรอบจ่ายที่กำหนดให้พนักงานและวันที่เริ่มมีผล</td></tr>}</tbody></table>}</div>
     {company&&run?.status==='confirmed'&&<PayrollPaymentsPanel company={company} run={run} items={items}/>}
-    <details className="rounded-xl border bg-white p-4"><summary className="cursor-pointer font-medium">งวดเดิมและประวัติ ({history.length} งวด)</summary><div className="mt-3 overflow-x-auto"><table className="w-full text-sm"><thead><tr><th className="p-2 text-left">ช่วงค่าจ้าง</th><th className="p-2 text-left">รอบ / กลุ่ม</th><th className="p-2 text-left">สถานะยอด</th><th className="p-2 text-right">เปิด</th></tr></thead><tbody>{history.map(row=><tr key={row.id} className="border-t"><td className="p-2">{row.period_start||row.payroll_month} – {row.period_end||lastDateOfMonth(row.payroll_month.slice(0,7))}</td><td className="p-2">{row.schedule_snapshot?.name||'รายเดือนเดิม'} · {row.payroll_type==='daily'?'รายวัน':row.payroll_type==='monthly_uninsured'?'รายเดือน ไม่เข้า สปส.':'รายเดือน เข้า สปส.'}</td><td className="p-2">{row.status==='confirmed'?'ยืนยันยอดแล้ว (ตรวจสถานะจ่ายเมื่อเปิด)':row.status==='cancelled'?'ยกเลิก':'ร่าง'}</td><td className="p-2 text-right"><button type="button" disabled={saving} onClick={()=>{if(!guardSelect())return;setKind(row.payroll_type||'permanent');setSelection({scheduleId:row.schedule_id||DEFAULT_PAY_SCHEDULE_ID,month:(row.period_end||row.payroll_month).slice(0,7),key:periodKey({start:row.period_start||row.payroll_month,end:row.period_end||lastDateOfMonth(row.payroll_month.slice(0,7)),paymentDate:row.payment_date||lastDateOfMonth(row.payroll_month.slice(0,7))}),start:row.period_start||row.payroll_month,end:row.period_end||lastDateOfMonth(row.payroll_month.slice(0,7)),pay:row.payment_date||lastDateOfMonth(row.payroll_month.slice(0,7))})}} className="rounded border px-3 py-1">เปิดงวด</button></td></tr>)}</tbody></table></div></details>
+    <details className="rounded-xl border bg-white p-4"><summary className="cursor-pointer font-medium">งวดเดิมและประวัติ ({history.length} งวด)</summary><div className="mt-3 overflow-x-auto"><table className="w-full text-sm"><thead><tr><th className="p-2 text-left">ช่วงค่าจ้าง</th><th className="p-2 text-left">รอบ / กลุ่ม</th><th className="p-2 text-left">สถานะยอด</th><th className="p-2 text-right">เปิด</th></tr></thead><tbody>{history.map(row=><tr key={row.id} className="border-t"><td className="p-2">{row.period_start||row.payroll_month} – {row.period_end||lastDateOfMonth(row.payroll_month.slice(0,7))}</td><td className="p-2">{row.schedule_snapshot?.name||'รายเดือนเดิม'} · {row.payroll_type==='daily'?'รายวัน':row.payroll_type==='monthly_uninsured'?'รายเดือน ไม่เข้า สปส.':'รายเดือน เข้า สปส.'}</td><td className="p-2">{row.status==='confirmed'?'ยืนยันยอดแล้ว (ตรวจสถานะจ่ายเมื่อเปิด)':row.status==='cancelled'?'ยกเลิก':'ร่าง'}</td><td className="p-2 text-right"><button type="button" disabled={saving} onClick={()=>openHistoryRun(row)} className="rounded border px-3 py-1">เปิดงวด</button></td></tr>)}</tbody></table></div></details>
     <Modal open={!!preview} onClose={()=>setPreview(null)} contentClassName="max-w-none h-full" stackClassName="z-[60]">{preview&&<div className="flex h-full flex-col"><div className="flex items-center justify-between gap-3 border-b p-4 pr-16"><div>{preview.item.employee_code} · {start} – {end}</div>{!locked&&<div className="flex gap-2"><button type="button" onClick={()=>markReviewed(false)} className="rounded-lg border px-3 py-2">ยังไม่ตรวจสอบ</button><button type="button" onClick={()=>markReviewed(true)} className="rounded-lg bg-emerald-600 px-3 py-2 text-white">ตรวจสอบแล้ว</button></div>}</div><iframe title="ตรวจสลิปก่อนยืนยันงวด" src={preview.url} className="min-h-[60vh] w-full flex-1"/></div>}</Modal>
     <Modal open={!!action} onClose={()=>{if(!saving)setAction(null)}} contentClassName="max-w-lg" stackClassName="z-[70]"><div className="space-y-4 p-5"><h3 className="pr-8 text-lg font-semibold">{action==='confirm'?'ยืนยันยอดและกันรายการค่าจ้าง':action==='reload'?'โหลดข้อมูลใหม่':action==='cancel'?'ยกเลิกงวดที่ยังไม่จ่าย':'เปิดปรับปรุงงวดที่ยังไม่จ่าย'}</h3><p className="text-sm text-gray-600">{action==='confirm'?`${start} – ${end} · ${items.length} คน · สุทธิ ${fmt(totals.net)} บาท หลังยืนยันเป็นรอจ่าย ยังไม่ได้บันทึกว่าจ่ายเงินจริง`:action==='reload'?'ข้อมูลที่ยังไม่บันทึกจะถูกแทนที่ด้วยข้อมูลล่าสุด':'ระบบเก็บสำเนายอดเดิม ยอดที่จ่ายจริงแล้วปรับด้วยรายการส่วนต่างเท่านั้น'}</p>{(action==='reopen'||action==='cancel')&&<textarea rows={3} value={reason} onChange={event=>setReason(event.target.value)} placeholder="เหตุผล" className={field}/>}<div className="flex justify-end gap-2"><button type="button" disabled={saving} onClick={()=>setAction(null)} className="rounded-lg border px-4 py-2">ยกเลิก</button><button type="button" disabled={saving} onClick={()=>{if(action==='confirm')void save(true,true);else if(action==='reload'){setAction(null);void load()}else void modifyRun(action==='cancel')}} className="rounded-lg bg-emerald-600 px-4 py-2 text-white">ยืนยัน</button></div>{message&&<p className="text-sm text-red-600">{message}</p>}</div></Modal>
   </div>
