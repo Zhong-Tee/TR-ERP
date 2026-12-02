@@ -11,6 +11,7 @@ interface MenuAccessContextType {
   menuAccessLoading: boolean
   /** Check if a menu key is accessible. */
   hasAccess: (menuKey: string) => boolean
+  hasPlanAccess: (menuKey: string) => boolean
   /** Force reload from DB (e.g. after saving role settings) */
   refreshMenuAccess: () => void
   /** Active temporary Store assignment for capabilities beyond menu access. */
@@ -19,9 +20,17 @@ interface MenuAccessContextType {
 
 const MenuAccessContext = createContext<MenuAccessContextType | undefined>(undefined)
 
+function menuAccessFromMap(map: Record<string, boolean> | null, menuKey: string): boolean {
+  const key = map && getMenuAccessCandidates(menuKey).find((candidate) => candidate in map)
+  return !!key && map?.[key] === true
+}
+
 export function MenuAccessProvider({ children }: { children: ReactNode }) {
   const { user } = useAuthContext()
   const [accessMap, setAccessMap] = useState<Record<string, boolean> | null>(null)
+  const [productionAccessMap, setProductionAccessMap] = useState<Record<string, boolean> | null>(null)
+  const role = normalizeRole(user?.role)
+  const usesProductionPlanMenus = role === 'packing_staff' || role === 'qc_staff'
   const [isWmsStoreBackup, setIsWmsStoreBackup] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const userAccessKey = `${user?.id || ''}:${user?.role || ''}`
@@ -33,6 +42,7 @@ export function MenuAccessProvider({ children }: { children: ReactNode }) {
     setPrevUserAccessKey(userAccessKey)
     setLoaded(false)
     setAccessMap(null)
+    setProductionAccessMap(null)
     setIsWmsStoreBackup(false)
   }
 
@@ -60,8 +70,8 @@ export function MenuAccessProvider({ children }: { children: ReactNode }) {
       const [menuResult, backupResult] = await Promise.all([
         supabase
           .from('st_user_menus')
-          .select('menu_key, has_access')
-          .eq('role', normalizeRole(user.role)),
+          .select('role, menu_key, has_access')
+          .in('role', usesProductionPlanMenus ? [role, 'production'] : [role]),
         supabase.rpc('is_current_wms_store_backup'),
       ])
       const { data, error } = menuResult
@@ -76,21 +86,20 @@ export function MenuAccessProvider({ children }: { children: ReactNode }) {
         if (showLoading) setLoaded(true)
         return
       }
-      if (!data || data.length === 0) {
-        setAccessMap({})
-      } else {
-        const map: Record<string, boolean> = {}
-        data.forEach((row: { menu_key: string; has_access: boolean }) => {
-          map[row.menu_key] = row.has_access
-        })
-        setAccessMap(map)
+      const map: Record<string, boolean> = {}
+      const productionMap: Record<string, boolean> = {}
+      for (const row of data ?? []) {
+        if (row.role === role) map[row.menu_key] = row.has_access
+        else if (row.role === 'production') productionMap[row.menu_key] = row.has_access
       }
+      setAccessMap(map)
+      setProductionAccessMap(productionMap)
     } catch (e) {
       console.error('MenuAccess load error:', e)
     } finally {
       setLoaded(true)
     }
-  }, [user?.id, user?.role])
+  }, [user?.id, user?.role, role, usesProductionPlanMenus])
 
   useEffect(() => {
     fetchAndApply(true)
@@ -102,7 +111,6 @@ export function MenuAccessProvider({ children }: { children: ReactNode }) {
     if (!user?.role) return
     if (isSuperadmin(user.role)) return
     if (!isDesktopDbManagedRole(user.role)) return
-    const role = normalizeRole(user.role)
     const channel = supabase
       .channel(`menu-access-${role}`)
       .on(
@@ -112,11 +120,18 @@ export function MenuAccessProvider({ children }: { children: ReactNode }) {
           fetchAndApply(false)
         },
       )
-      .subscribe()
+    if (usesProductionPlanMenus) {
+      channel.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'st_user_menus', filter: 'role=eq.production' },
+        () => { void fetchAndApply(false) },
+      )
+    }
+    channel.subscribe()
     return () => {
       supabase.removeChannel(channel)
     }
-  }, [user?.role, fetchAndApply])
+  }, [user?.role, role, usesProductionPlanMenus, fetchAndApply])
 
   // สิทธิ์มีวันเริ่ม/หมดอายุ จึงตรวจซ้ำแม้ไม่มีการแก้แถวในฐานข้อมูล
   useEffect(() => {
@@ -144,20 +159,19 @@ export function MenuAccessProvider({ children }: { children: ReactNode }) {
         const backupDecision = wmsStoreBackupMenuDecision(menuKey)
         if (backupDecision !== null) return backupDecision
       }
-      if (accessMap === null) return false
-      const candidates = getMenuAccessCandidates(menuKey)
-      for (const candidate of candidates) {
-        if (candidate in accessMap) {
-          return accessMap[candidate] === true
-        }
-      }
-      return false
+      const map = menuKey === 'plan' && usesProductionPlanMenus ? productionAccessMap : accessMap
+      return menuAccessFromMap(map, menuKey)
     },
-    [accessMap, isWmsStoreBackup, user?.role],
+    [accessMap, productionAccessMap, usesProductionPlanMenus, isWmsStoreBackup, user?.role],
+  )
+
+  const hasPlanAccess = useCallback(
+    (menuKey: string) => usesProductionPlanMenus ? menuAccessFromMap(productionAccessMap, menuKey) : hasAccess(menuKey),
+    [usesProductionPlanMenus, productionAccessMap, hasAccess],
   )
 
   return (
-    <MenuAccessContext.Provider value={{ menuAccess: accessMap, menuAccessLoading: !loaded, hasAccess, refreshMenuAccess, isWmsStoreBackup }}>
+    <MenuAccessContext.Provider value={{ menuAccess: accessMap, menuAccessLoading: !loaded, hasAccess, hasPlanAccess, refreshMenuAccess, isWmsStoreBackup }}>
       {children}
     </MenuAccessContext.Provider>
   )

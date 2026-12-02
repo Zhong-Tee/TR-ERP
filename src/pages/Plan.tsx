@@ -727,15 +727,17 @@ type PlanProps = { tvMode?: boolean }
 
 export default function Plan({ tvMode = false }: PlanProps) {
   const { user } = useAuthContext()
-  const { hasAccess, menuAccessLoading, isWmsStoreBackup } = useMenuAccess()
+  const { hasPlanAccess, menuAccessLoading, isWmsStoreBackup } = useMenuAccess()
   const isTechnician = user?.role === 'technician'
-  const canAccessPlanView = (view: ViewKey) =>
+  const canAccessPlanView = useCallback((view: ViewKey) =>
     isTechnician
       ? view === 'dash'
-      : (view === 'issue' && isOperationalIssueRole(user?.role)) || hasAccess(PLAN_MENU_KEY_MAP[view] || view)
+      : (view === 'issue' && isOperationalIssueRole(user?.role)) || hasPlanAccess(PLAN_MENU_KEY_MAP[view] || view),
+    [isTechnician, user?.role, hasPlanAccess],
+  )
   const unlocked = isAdminOrSuperadmin(user?.role) && !tvMode
   const canManageCancelledStock = isRoleInAllowedList(user?.role, ['superadmin', 'admin', 'store']) && !tvMode
-  const canSelectPlanDate = unlocked || user?.role === 'production' || isTechnician || tvMode
+  const canSelectPlanDate = unlocked || isOperationalIssueRole(user?.role) || isTechnician || tvMode
   const canEditProductionLine = unlocked || (user?.role === 'production' && !tvMode)
   const isSuperadmin = user?.role === 'superadmin'
   const [settings, setSettings] = useState<PlanSettingsData>(defaultSettings)
@@ -750,7 +752,12 @@ export default function Plan({ tvMode = false }: PlanProps) {
   const [planReadError, setPlanReadError] = useState('')
   const [loading, setLoading] = useState(true)
   const [_dbStatus, setDbStatus] = useState('กำลังโหลด...')
-  const [currentView, setCurrentView] = useState<ViewKey>('dash')
+  const [selectedView, setCurrentView] = useState<ViewKey>('dash')
+  const currentView = tvMode
+    ? 'dash'
+    : menuAccessLoading
+      ? undefined
+      : canAccessPlanView(selectedView) ? selectedView : ALL_PLAN_VIEWS.find(canAccessPlanView)
   const [dashboardSubView, setDashboardSubView] = useState<DashboardSubView>('schedule')
   const issueOpenCount = useSyncExternalStore(
     subscribeIssueOnCount,
@@ -794,15 +801,6 @@ export default function Plan({ tvMode = false }: PlanProps) {
     field: 'planStart' | 'actualStart' | 'actualEnd'
     value: string
   } | null>(null)
-
-  useEffect(() => {
-    if (tvMode) return
-    if (menuAccessLoading) return
-    if (!canAccessPlanView(currentView)) {
-      const first = ALL_PLAN_VIEWS.find(canAccessPlanView)
-      if (first) setCurrentView(first)
-    }
-  }, [menuAccessLoading, tvMode])
 
   useEffect(() => {
     if (!tvMode) return
@@ -2129,7 +2127,7 @@ export default function Plan({ tvMode = false }: PlanProps) {
     )
   }
 
-  if (tvMode && !menuAccessLoading && !hasAccess('plan-dash')) {
+  if (tvMode && !menuAccessLoading && !hasPlanAccess('plan-dash')) {
     return (
       <div className="flex min-h-[50vh] flex-col items-center justify-center gap-2 px-4 text-center text-gray-600">
         <p className="text-lg font-semibold text-gray-800">ไม่มีสิทธิ์เปิดหน้าแสดงผลบนทีวี</p>
