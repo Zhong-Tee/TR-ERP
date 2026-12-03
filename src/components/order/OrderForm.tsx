@@ -22,6 +22,8 @@ import {
 } from '../../lib/postSlipVerificationStatus'
 import { mapWyCustomerFields } from '../../lib/wyCustomerMapping'
 import Modal from '../ui/Modal'
+import { CoverPatternPicker } from '../ui/CoverPattern'
+import { COVER_PRODUCT_CODE, writeCoverPattern } from '../../lib/coverPatterns'
 import { checkSalesDiscount, discountBlocksCompletion, maySkipSlip, DISCOUNT_STATUS, type DiscountCheck, type DiscountPreview } from '../../lib/salesDiscountApproval'
 import * as XLSX from 'xlsx'
 import * as Papa from 'papaparse'
@@ -5438,6 +5440,8 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
     return () => { cancelled = true; clearTimeout(timer); window.removeEventListener('discount-approval-refresh', refresh) }
   }, [discountPreviewKey, order?.id, usesDiscountApproval, formData.discount])
 
+  const coverProduct = products.find((product) => product.product_code === COVER_PRODUCT_CODE)
+
   return (
     <>
     <Modal open={discountRequestOpen} onClose={() => { if (!loading) setDiscountRequestOpen(false) }} contentClassName="max-w-lg" ariaLabelledby="sales-discount-request-title">
@@ -5984,6 +5988,8 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
             </thead>
             <tbody>
               {items.map((item, index) => {
+                const canPickCover = coverProduct && String(coverProduct.id) === String(item.product_id) &&
+                  !formDisabled && isFieldEnabled(index, 'notes')
                 const productCategory = getProductCategoryForItem(item)
                 const isSystemAutoGift = isSystemAutoGiftItem(item)
                 const patternInputValue =
@@ -6540,6 +6546,12 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
                         />
                       )
                     })()}
+                    {canPickCover && (
+                      <CoverPatternPicker
+                        notes={item.notes || ''}
+                        onSelect={(code) => updateItem(index, 'notes', writeCoverPattern(item.notes || '', code))}
+                      />
+                    )}
                   </td>
                   <td className="border p-1.5">
                     {(() => {

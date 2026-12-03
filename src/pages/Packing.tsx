@@ -12,6 +12,7 @@ import { sortOrderItemsForExport } from '../lib/orderItemExportSort'
 import { isCondoStampProductName } from '../lib/condoStamp'
 import { SELF_PICKUP_CHANNELS } from '../lib/channelBehavior'
 import Modal from '../components/ui/Modal'
+import { CoverPatternPreview } from '../components/ui/CoverPattern'
 import PackingScanWarning, { type PackingScanWarningDetails } from '../components/packing/PackingScanWarning'
 import {
   addQueueItem,
@@ -1546,7 +1547,7 @@ export default function Packing() {
       if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return
       const target = event.target
       if (target instanceof HTMLElement && target !== itemScanRef.current && target !== parcelScanRef.current &&
-        (target.isContentEditable || target.closest('input, textarea, select'))) return
+        (target.isContentEditable || target.closest('input, textarea, select, [data-cover-control]'))) return
       if (document.querySelector('[data-modal-content]')) return
       const canScan = [parcelScanRef.current, itemScanRef.current].some((input) => input && !input.disabled)
       if (!canScan) return
@@ -3608,7 +3609,10 @@ export default function Packing() {
                               <td className="p-2 border">{combinedPattern}</td>
                               <td className="p-2 border">{item.font || ''}</td>
                               <td className="p-2 border">{item.details || ''}</td>
-                              <td className="p-2 border">{displayNotes}</td>
+                              <td className="p-2 border">
+                                {displayNotes}
+                                <CoverPatternPreview productCode={item.product_code} notes={displayNotes} />
+                              </td>
                               <td className="p-2 border text-center">
                                 {fileLink ? (
                                   <a
@@ -4744,7 +4748,10 @@ export default function Packing() {
                                 <td className="p-2 border">{combinedPattern}</td>
                                 <td className="p-2 border">{item.font || ''}</td>
                                 <td className="p-2 border">{item.details || ''}</td>
-                                <td className="p-2 border">{displayNotes}</td>
+                                <td className="p-2 border">
+                                  {displayNotes}
+                                  <CoverPatternPreview productCode={item.product_code} notes={displayNotes} />
+                                </td>
                                 <td className="p-2 border text-center">
                                   {fileLink ? (
                                     <a

@@ -55,6 +55,7 @@ import type { BulkImportResult } from '../lib/qcApi'
 import type { WorkOrderWithProgress } from '../lib/qcApi'
 import { supabase } from '../lib/supabase'
 import Modal from '../components/ui/Modal'
+import { CoverPatternPreview } from '../components/ui/CoverPattern'
 import Papa from 'papaparse'
 import { isAdminOrSuperadmin } from '../config/accessPolicy'
 import UrgencyBadge, { WoUrgencyChips } from '../components/common/UrgencyBadge'
@@ -1679,6 +1680,7 @@ export default function QC() {
   }
 
   function handleKeydown(e: React.KeyboardEvent) {
+    if (document.querySelector('[data-cover-dialog]')) return
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement).tagName)) return
     if (currentView === 'qc' && qcState.step === 'working') {
       if (e.key === 'ArrowLeft') navigateItem(-1)
@@ -1708,7 +1710,7 @@ export default function QC() {
       const isZero = e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0'
       const isShortcut = isSpace || isZero
 
-      if (!isShortcut) return
+      if (!isShortcut || target?.closest('[data-cover-control]') || document.querySelector('[data-cover-dialog]')) return
       if (failReasonModalOpen || loading) return
 
       // อนุญาตคีย์ลัดตอนโฟกัสช่องสแกนเฉพาะเมื่อยังไม่ได้พิมพ์/สแกนค่าใด ๆ
@@ -2184,6 +2186,12 @@ export default function QC() {
                           <div className="mb-2 text-sm">
                             <span className="text-gray-500">หมายเหตุ: </span>
                             <span className="font-medium">{currentItem.remark}</span>
+                            <CoverPatternPreview
+                              key={currentItem.uid}
+                              productCode={currentItem.product_code}
+                              notes={currentItem.remark}
+                              largeThumbnail
+                            />
                           </div>
                         )}
                         </div>
