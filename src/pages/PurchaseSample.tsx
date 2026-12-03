@@ -73,6 +73,10 @@ function formatSampleCost(cost?: number | null, suffix = '') {
   return cost == null ? '-' : cost.toLocaleString('th-TH', { maximumSignificantDigits: 21 }) + suffix
 }
 
+function formatSampleDate(date: string) {
+  return new Date(date).toLocaleDateString('th-TH', { day: '2-digit', month: 'short', year: 'numeric' })
+}
+
 type SampleSellerType = 'thailand' | 'foreign'
 
 const SAMPLE_SELLER_TYPES: { value: SampleSellerType; label: string }[] = [
@@ -80,8 +84,13 @@ const SAMPLE_SELLER_TYPES: { value: SampleSellerType; label: string }[] = [
   { value: 'foreign', label: 'ต่างประเทศ' },
 ]
 
+function sampleSellerLabel(seller: { name: string; name_cn: string | null }) {
+  const chineseName = seller.name_cn?.trim()
+  return chineseName ? `${seller.name} (${chineseName})` : seller.name
+}
+
 function SampleSellerSelect({ sellers, sellerId, savedName, onChange }: {
-  sellers: { id: string; name: string; seller_type: string }[]
+  sellers: Awaited<ReturnType<typeof loadSellers>>
   sellerId?: string | null
   savedName?: string | null
   onChange: (sellerId: string | null) => void
@@ -115,10 +124,10 @@ function SampleSellerSelect({ sellers, sellerId, savedName, onChange }: {
         >
           <option value="">ไม่ระบุผู้ขาย</option>
           {selectedName && selectedSeller?.seller_type !== activeType && (
-            <option value={selectedValue} disabled>{selectedName}</option>
+            <option value={selectedValue} disabled>{selectedSeller ? sampleSellerLabel(selectedSeller) : selectedName}</option>
           )}
           {sellers.filter((seller) => seller.seller_type === activeType).map((seller) => (
-            <option key={seller.id} value={seller.id}>{seller.name}</option>
+            <option key={seller.id} value={seller.id}>{sampleSellerLabel(seller)}</option>
           ))}
         </select>
       </label>
@@ -156,11 +165,6 @@ export default function PurchaseSample() {
   const [statusFilter, setStatusFilter] = useState('all')
   const [statusCounts, setStatusCounts] = useState({ pending_receipt: 0, received: 0, testing: 0 })
 
-  const [debouncedSearch, setDebouncedSearch] = useState(search)
-  useEffect(() => {
-    const timer = setTimeout(() => setDebouncedSearch(search), 400)
-    return () => clearTimeout(timer)
-  }, [search])
 
   const [createOpen, setCreateOpen] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -212,7 +216,38 @@ export default function PurchaseSample() {
     return () => window.removeEventListener('purchase-sample-create', handleCreateFromTopBar)
   }, [handleCreateFromTopBar])
 
-  useEffect(() => { loadAll() }, [statusFilter, debouncedSearch, canManageCost])
+  useEffect(() => { loadAll() }, [statusFilter, canManageCost])
+
+  const filteredSamples = useMemo(() => {
+    const terms = search.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (!terms.length) return samples
+
+    const sellerChineseNames = new Map(sellers.map((seller) => [seller.name, seller.name_cn]))
+    return samples.filter((sample) => {
+      const items = sample.inv_sample_items ?? []
+      const fields = [
+        sample.sample_no, sample.status, STATUS_MAP[sample.status]?.label, sample.sample_label,
+        sample.supplier_name, sellerChineseNames.get(sample.supplier_name ?? ''),
+        sample.testing_by_name, sample.note, sample.test_result, sample.test_note,
+        sample.rejection_reason, items.length,
+        ...[sample.received_by, sample.testing_started_by, sample.tested_by, sample.approved_by]
+          .map((id) => id ? userMap[id] : undefined),
+        ...[sample.received_at, sample.testing_started_at, sample.tested_at, sample.approved_at]
+          .flatMap((date) => date ? [date.slice(0, 10), formatSampleDate(date)] : []),
+        ...items.flatMap((item) => [
+          item.product_name_manual, item.pr_products?.product_code, item.pr_products?.product_name,
+          item.pr_products?.product_name_cn, item.sample_converted_product_code, item.qty,
+          item.note, item.item_test_result, item.item_test_note,
+          item.item_test_result === 'passed' ? 'ผ่าน' : item.item_test_result === 'failed' ? 'ไม่ผ่าน' : null,
+          canManageCost && item.inv_sample_item_costs?.unit_cost != null
+            ? formatSampleCost(item.inv_sample_item_costs.unit_cost, ' บาท')
+            : null,
+        ]),
+      ]
+      const searchable = fields.filter((value) => value != null).join(' ').toLowerCase()
+      return terms.every((term) => searchable.includes(term))
+    })
+  }, [samples, search, sellers, userMap, canManageCost])
 
   const sortedCategoryOptions = useMemo(() => [...categoryOptions].sort((a, b) => a.localeCompare(b, 'th')), [categoryOptions])
 
@@ -220,7 +255,7 @@ export default function PurchaseSample() {
     setLoading(true)
     try {
       const [sampleData, sellerData, categories, counts] = await Promise.all([
-        loadSamples({ status: statusFilter, search: debouncedSearch, includeCosts: canManageCost }),
+        loadSamples({ status: statusFilter, includeCosts: canManageCost }),
         loadSellers(),
         loadProductCategoryOptions(),
         loadSampleStatusCounts(),
@@ -618,7 +653,8 @@ export default function PurchaseSample() {
           <div className="flex-1 min-w-[200px]">
             <input
               type="text"
-              placeholder="ค้นหาเลขที่..."
+              aria-label="ค้นหาข้อมูลสินค้าตัวอย่าง"
+              placeholder="ค้นหาเลขที่ ชื่อสินค้า ผู้ขาย หมายเหตุ..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full px-3 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
@@ -633,7 +669,7 @@ export default function PurchaseSample() {
           <div className="flex justify-center items-center py-16">
             <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-emerald-500" />
           </div>
-        ) : samples.length === 0 ? (
+        ) : filteredSamples.length === 0 ? (
           <div className="text-center py-16 text-gray-400">ไม่พบรายการสินค้าตัวอย่าง</div>
         ) : (
           <div className="overflow-x-auto">
@@ -654,7 +690,7 @@ export default function PurchaseSample() {
                 </tr>
               </thead>
               <tbody className="divide-y">
-                {samples.map((s) => {
+                {filteredSamples.map((s) => {
                   const st = STATUS_MAP[s.status] || { label: s.status, color: 'bg-gray-100 text-gray-700' }
                   return (
                     <tr key={s.id} className="hover:bg-gray-50/50 transition-colors">
@@ -675,7 +711,7 @@ export default function PurchaseSample() {
                         </td>
                       )}
                       <td className="px-4 py-3 text-gray-600">
-                        {s.received_at ? new Date(s.received_at).toLocaleDateString('th-TH', { day: '2-digit', month: 'short', year: 'numeric' }) : '-'}
+                        {s.received_at ? formatSampleDate(s.received_at) : '-'}
                       </td>
                       <td className="px-4 py-3 text-gray-500 max-w-[200px] truncate">{s.note || '-'}</td>
                       <td className="px-4 py-3 text-right">
@@ -824,7 +860,21 @@ export default function PurchaseSample() {
                     onChange={(unitCost) => setEditItems((prev) => prev.map((value, i) => i === index ? { ...value, unitCost } : value))}
                   />
                 )}
-                <div><label className="block text-xs text-gray-500 mb-0.5">รูปถ่าย</label><input type="file" accept="image/*" onChange={(e) => { const file = e.target.files?.[0]; if (!file) return; setEditItems((prev) => prev.map((v, i) => i === index ? { ...v, image_file: file, image_preview: URL.createObjectURL(file) } : v)); e.target.value = '' }} className="w-full text-xs" />{item.image_preview && <img src={item.image_preview} alt="" className="mt-2 w-20 h-20 object-cover rounded border" />}</div>
+                <div>
+                  <label className="block text-xs text-gray-500 mb-0.5">รูปถ่าย</label>
+                  <input type="file" accept="image/*" onChange={(e) => { const file = e.target.files?.[0]; if (!file) return; setEditItems((prev) => prev.map((v, i) => i === index ? { ...v, image_file: file, image_preview: URL.createObjectURL(file) } : v)); e.target.value = '' }} className="w-full text-xs" />
+                  {item.image_preview && (
+                    <button
+                      type="button"
+                      onClick={() => setEnlargedImage(item.image_preview)}
+                      aria-label="ดูรูปสินค้าตัวอย่างขนาดใหญ่"
+                      title="คลิกเพื่อขยายรูป"
+                      className="mt-2 block h-20 w-20 cursor-zoom-in overflow-hidden rounded border border-gray-200 hover:border-blue-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
+                    >
+                      <img src={item.image_preview} alt="" className="h-full w-full object-cover" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

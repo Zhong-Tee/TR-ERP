@@ -689,28 +689,22 @@ export async function loadPODetailWithItems(poId: string) {
 
 export interface SampleListFilters {
   status?: string
-  search?: string
   includeCosts?: boolean
 }
 
 export async function loadSamples(filters: SampleListFilters = {}): Promise<InventorySample[]> {
-  let q = supabase
-    .from('inv_samples')
-    .select(filters.includeCosts
-      ? '*, inv_sample_items(id, inv_sample_item_costs(unit_cost))'
-      : '*, inv_sample_items(id)')
-    .order('created_at', { ascending: false })
-
-  if (filters.status && filters.status !== 'all') {
-    q = q.eq('status', filters.status)
-  }
-  if (filters.search) {
-    q = q.ilike('sample_no', `%${filters.search}%`)
-  }
-
-  const { data, error } = await q
-  if (error) throw error
-  return (data || []) as unknown as InventorySample[]
+  const itemColumns = 'id, qty, product_name_manual, note, item_test_result, item_test_note, sample_converted_product_code, pr_products:pr_products!inv_sample_items_product_id_fkey(product_code, product_name, product_name_cn)'
+  const costColumns = filters.includeCosts ? ', inv_sample_item_costs(unit_cost)' : ''
+  const rows = await fetchAllSupabasePages((from, to) => {
+    let query = supabase
+      .from('inv_samples')
+      .select(`*, inv_sample_items(${itemColumns}${costColumns})`)
+      .order('created_at', { ascending: false })
+      .order('id')
+    if (filters.status && filters.status !== 'all') query = query.eq('status', filters.status)
+    return query.range(from, to)
+  })
+  return rows as unknown as InventorySample[]
 }
 
 export type SampleActiveStatus = 'pending_receipt' | 'received' | 'testing'
