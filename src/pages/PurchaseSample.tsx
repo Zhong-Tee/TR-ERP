@@ -37,9 +37,93 @@ interface DraftItem {
   id?: string
   product_name_manual: string
   qty: number
+  unitCost?: string
   note: string
   image_file: File | null
   image_preview: string
+}
+
+function SampleCostInput({ value, onChange }: { value?: string; onChange: (value: string) => void }) {
+  return (
+    <label className="block text-xs text-gray-500">
+      ต้นทุนต่อหน่วย (บาท)
+      <input
+        type="text"
+        inputMode="decimal"
+        value={value ?? ''}
+        onChange={(event) => onChange(event.target.value)}
+        className="mt-0.5 w-full px-2 py-1.5 border rounded-lg text-sm"
+        placeholder="เว้นว่างได้"
+      />
+    </label>
+  )
+}
+
+function parseSampleCost(value?: string) {
+  const amount = value?.trim()
+  if (!amount) return null
+  const cost = Number(amount)
+  if (!/^\d+(?:\.\d+)?$/.test(amount) || !Number.isFinite(cost)) {
+    throw new Error('กรุณาระบุต้นทุนต่อหน่วยเป็นตัวเลขตั้งแต่ 0 ขึ้นไป')
+  }
+  return cost
+}
+
+function formatSampleCost(cost?: number | null, suffix = '') {
+  return cost == null ? '-' : cost.toLocaleString('th-TH', { maximumSignificantDigits: 21 }) + suffix
+}
+
+type SampleSellerType = 'thailand' | 'foreign'
+
+const SAMPLE_SELLER_TYPES: { value: SampleSellerType; label: string }[] = [
+  { value: 'thailand', label: 'ไทย' },
+  { value: 'foreign', label: 'ต่างประเทศ' },
+]
+
+function SampleSellerSelect({ sellers, sellerId, savedName, onChange }: {
+  sellers: { id: string; name: string; seller_type: string }[]
+  sellerId?: string | null
+  savedName?: string | null
+  onChange: (sellerId: string | null) => void
+}) {
+  const [filter, setFilter] = useState<SampleSellerType>()
+  const selectedSeller = sellers.find((seller) => sellerId === undefined ? seller.name === savedName : seller.id === sellerId)
+  const selectedName = selectedSeller?.name ?? (sellerId === undefined ? savedName : null)
+  const selectedValue = selectedSeller?.id ?? (selectedName ? 'saved' : '')
+  const activeType = filter ?? (selectedSeller?.seller_type === 'foreign' ? 'foreign' : 'thailand')
+  return (
+    <div className="flex items-end gap-2">
+      <div role="group" aria-label="ประเภทผู้ขาย" className="flex shrink-0 gap-1.5 sm:gap-2">
+        {SAMPLE_SELLER_TYPES.map(({ value, label }) => (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={activeType === value}
+            onClick={() => setFilter(value)}
+            className={`whitespace-nowrap px-2 py-2 sm:px-3 border rounded-lg text-sm ${activeType === value ? 'border-blue-500 bg-blue-50 text-blue-800' : 'border-gray-200 text-gray-700 hover:bg-gray-50'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <label className="block min-w-0 flex-1 text-sm text-gray-700">
+        ชื่อผู้ขาย
+        <select
+          value={selectedValue}
+          onChange={(event) => onChange(event.target.value || null)}
+          className="mt-1 w-full px-3 py-2 border rounded-lg bg-white text-sm"
+        >
+          <option value="">ไม่ระบุผู้ขาย</option>
+          {selectedName && selectedSeller?.seller_type !== activeType && (
+            <option value={selectedValue} disabled>{selectedName}</option>
+          )}
+          {sellers.filter((seller) => seller.seller_type === activeType).map((seller) => (
+            <option key={seller.id} value={seller.id}>{seller.name}</option>
+          ))}
+        </select>
+      </label>
+    </div>
+  )
 }
 
 interface TestItemResult {
@@ -65,7 +149,7 @@ export default function PurchaseSample() {
 
   const [samples, setSamples] = useState<InventorySample[]>([])
   const [categoryOptions, setCategoryOptions] = useState<string[]>([])
-  const [sellers, setSellers] = useState<Array<{ id: string; name: string; name_cn: string | null }>>([])
+  const [sellers, setSellers] = useState<Awaited<ReturnType<typeof loadSellers>>>([])
   const [userMap, setUserMap] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
@@ -82,12 +166,15 @@ export default function PurchaseSample() {
   const [saving, setSaving] = useState(false)
   const [draftItems, setDraftItems] = useState<DraftItem[]>([{ product_name_manual: '', qty: 1, note: '', image_file: null, image_preview: '' }])
   const [note, setNote] = useState('')
+  const [sellerId, setSellerId] = useState<string | null>(null)
   const [receiptStatus, setReceiptStatus] = useState<'pending_receipt' | 'received'>('received')
   const [editing, setEditing] = useState<InventorySample | null>(null)
   const [editItems, setEditItems] = useState<DraftItem[]>([])
   const [editNote, setEditNote] = useState('')
+  const [editSellerId, setEditSellerId] = useState<string | null>()
   const [editReceiptStatus, setEditReceiptStatus] = useState<'pending_receipt' | 'received'>('received')
   const canEdit = ['superadmin', 'admin', 'store', 'account'].includes(user?.role || '')
+  const canManageCost = user?.role === 'superadmin' || user?.role === 'account'
 
   const [viewing, setViewing] = useState<InventorySample | null>(null)
   const [enlargedImage, setEnlargedImage] = useState('')
@@ -125,7 +212,7 @@ export default function PurchaseSample() {
     return () => window.removeEventListener('purchase-sample-create', handleCreateFromTopBar)
   }, [handleCreateFromTopBar])
 
-  useEffect(() => { loadAll() }, [statusFilter, debouncedSearch])
+  useEffect(() => { loadAll() }, [statusFilter, debouncedSearch, canManageCost])
 
   const sortedCategoryOptions = useMemo(() => [...categoryOptions].sort((a, b) => a.localeCompare(b, 'th')), [categoryOptions])
 
@@ -133,13 +220,13 @@ export default function PurchaseSample() {
     setLoading(true)
     try {
       const [sampleData, sellerData, categories, counts] = await Promise.all([
-        loadSamples({ status: statusFilter, search: debouncedSearch }),
+        loadSamples({ status: statusFilter, search: debouncedSearch, includeCosts: canManageCost }),
         loadSellers(),
         loadProductCategoryOptions(),
         loadSampleStatusCounts(),
       ])
-      setSamples(sampleData.map((s: any) => ({ ...s, _itemCount: s.inv_sample_items?.length ?? 0 })))
-      setSellers(sellerData as any)
+      setSamples(sampleData)
+      setSellers(sellerData)
       setCategoryOptions(categories)
       setStatusCounts(counts)
 
@@ -169,6 +256,7 @@ export default function PurchaseSample() {
     if (valid.length !== 1) { showMessage({ message: 'กรุณาระบุสินค้าตัวอย่าง 1 รายการ' }); return }
     setSaving(true)
     try {
+      const cost = canManageCost ? parseSampleCost(valid[0].unitCost) : null
       const derivedSampleLabel = valid[0].product_name_manual.trim()
       const itemsWithImage = await Promise.all(valid.map(async (item) => {
         let imageUrl: string | undefined = undefined
@@ -185,17 +273,20 @@ export default function PurchaseSample() {
           image_url: imageUrl,
           qty: item.qty,
           note: item.note || undefined,
+          unit_cost: cost ?? undefined,
         }
       }))
       await createSample({
         items: itemsWithImage,
         sampleLabel: derivedSampleLabel,
+        sellerId: sellerId ?? undefined,
         note: note.trim() || undefined,
         userId: user?.id,
         receiptStatus,
       })
       setDraftItems([{ product_name_manual: '', qty: 1, note: '', image_file: null, image_preview: '' }])
       setNote('')
+      setSellerId(null)
       setReceiptStatus('received')
       setCreateOpen(false)
       await loadAll()
@@ -240,11 +331,13 @@ export default function PurchaseSample() {
         id: item.id,
         product_name_manual: item.product_name_manual || item.pr_products?.product_name || '',
         qty: Number(item.qty) || 1,
+        unitCost: canManageCost ? String(item.inv_sample_item_costs?.unit_cost ?? '') : undefined,
         note: item.note || '',
         image_file: null,
         image_preview: item.image_url || '',
       })))
       setEditNote(detail.note || '')
+      setEditSellerId(undefined)
       setEditReceiptStatus(detail.status === 'pending_receipt' ? 'pending_receipt' : 'received')
     } catch (e: any) {
       showMessage({ title: 'เกิดข้อผิดพลาด', message: 'เปิดรายการเพื่อแก้ไขไม่สำเร็จ: ' + (e?.message || e) })
@@ -259,7 +352,13 @@ export default function PurchaseSample() {
     if (!valid.length) { showMessage({ message: 'กรุณาระบุสินค้าตัวอย่างอย่างน้อย 1 รายการ' }); return }
     setSaving(true)
     try {
-      const items = await Promise.all(valid.map(async (item) => {
+      const costs = valid.map((item) => {
+        if (!canManageCost) return undefined
+        const savedCost = editing.inv_sample_items?.find((previous) => previous.id === item.id)?.inv_sample_item_costs?.unit_cost ?? null
+        const cost = parseSampleCost(item.unitCost)
+        return cost === savedCost ? undefined : cost
+      })
+      const items = await Promise.all(valid.map(async (item, index) => {
         let imageUrl = item.image_preview || undefined
         if (item.image_file) {
           const ext = item.image_file.name.split('.').pop() || 'jpg'
@@ -268,12 +367,20 @@ export default function PurchaseSample() {
           if (error) throw error
           imageUrl = supabase.storage.from(SAMPLE_IMAGES_BUCKET).getPublicUrl(fileName).data.publicUrl
         }
-        return { id: item.id, product_name_manual: item.product_name_manual.trim(), image_url: imageUrl, qty: item.qty, note: item.note.trim() || undefined }
+        return {
+          id: item.id,
+          product_name_manual: item.product_name_manual.trim(),
+          image_url: imageUrl,
+          qty: item.qty,
+          note: item.note.trim() || undefined,
+          unit_cost: costs[index],
+        }
       }))
       await updateSample({
         sampleId: editing.id,
         items,
         sampleLabel: valid[0].product_name_manual.trim(),
+        sellerId: editSellerId,
         note: editNote.trim() || undefined,
         receiptStatus: editReceiptStatus,
       })
@@ -536,9 +643,11 @@ export default function PurchaseSample() {
                   <th className="px-4 py-3 text-left font-semibold text-gray-600">เลขที่</th>
                   <th className="px-4 py-3 text-left font-semibold text-gray-600">สถานะ</th>
                   <th className="px-4 py-3 text-left font-semibold text-gray-600">ชื่อเรียกสินค้า</th>
+                  <th className="px-4 py-3 text-left font-semibold text-gray-600">ผู้ขาย</th>
                   <th className="px-4 py-3 text-left font-semibold text-gray-600">ผู้ทดสอบ</th>
                   <th className="px-4 py-3 text-left font-semibold text-gray-600">ผู้อนุมัติ</th>
                   <th className="px-4 py-3 text-center font-semibold text-gray-600">รายการ</th>
+                  {canManageCost && <th className="px-4 py-3 text-right font-semibold text-gray-600">ต้นทุนต่อหน่วย</th>}
                   <th className="px-4 py-3 text-left font-semibold text-gray-600">วันที่รับ</th>
                   <th className="px-4 py-3 text-left font-semibold text-gray-600">หมายเหตุตอนรับสินค้า</th>
                   <th className="px-4 py-3 text-right font-semibold text-gray-600">การจัดการ</th>
@@ -556,9 +665,15 @@ export default function PurchaseSample() {
                         </span>
                       </td>
                       <td className="px-4 py-3 text-gray-700 font-medium">{s.sample_label || '-'}</td>
+                      <td className="px-4 py-3 text-gray-600">{s.supplier_name || '-'}</td>
                       <td className="px-4 py-3 text-gray-600">{s.testing_by_name || '-'}</td>
                       <td className="px-4 py-3 text-gray-600">{s.approved_by ? userMap[s.approved_by] || '-' : '-'}</td>
-                      <td className="px-4 py-3 text-center text-gray-600">{(s as any)._itemCount || '-'}</td>
+                      <td className="px-4 py-3 text-center text-gray-600">{s.inv_sample_items?.length || '-'}</td>
+                      {canManageCost && (
+                        <td className="px-4 py-3 text-right whitespace-nowrap tabular-nums text-gray-600">
+                          {s.inv_sample_items?.map((item) => formatSampleCost(item.inv_sample_item_costs?.unit_cost, ' บาท')).join(' / ') || '-'}
+                        </td>
+                      )}
                       <td className="px-4 py-3 text-gray-600">
                         {s.received_at ? new Date(s.received_at).toLocaleDateString('th-TH', { day: '2-digit', month: 'short', year: 'numeric' }) : '-'}
                       </td>
@@ -605,16 +720,20 @@ export default function PurchaseSample() {
               ))}
             </div>
           </fieldset>
+          <SampleSellerSelect sellers={sellers} sellerId={sellerId} onChange={setSellerId} />
           <div className="space-y-3 max-h-[45vh] overflow-y-auto pr-1">
             {draftItems.map((item, index) => (
               <div key={`draft-${index}`} className="border rounded-lg p-3 bg-gray-50/50 space-y-2">
-                <input
-                  type="text"
-                  value={item.product_name_manual}
-                  onChange={(e) => updateDraftItem(index, { product_name_manual: e.target.value })}
-                  className="w-full px-3 py-2 border rounded-lg text-sm"
-                  placeholder="ชื่อสินค้าตัวอย่าง"
-                />
+                <label className="block text-xs text-gray-500">
+                  ชื่อสินค้า
+                  <input
+                    type="text"
+                    value={item.product_name_manual}
+                    onChange={(e) => updateDraftItem(index, { product_name_manual: e.target.value })}
+                    className="mt-0.5 w-full px-3 py-2 border rounded-lg text-sm"
+                    placeholder="ชื่อสินค้าตัวอย่าง"
+                  />
+                </label>
                 <div className="grid grid-cols-3 gap-2">
                   <div>
                     <label className="block text-xs text-gray-500 mb-0.5">จำนวน</label>
@@ -628,6 +747,7 @@ export default function PurchaseSample() {
                     <button onClick={() => removeDraftItem(index)} disabled={draftItems.length === 1} className="w-full px-2 py-1.5 bg-red-50 text-red-600 rounded-lg hover:bg-red-100 text-sm disabled:opacity-30">ลบ</button>
                   </div>
                 </div>
+                {canManageCost && <SampleCostInput value={item.unitCost} onChange={(unitCost) => updateDraftItem(index, { unitCost })} />}
                 <div>
                   <label className="block text-xs text-gray-500 mb-0.5">รูปถ่าย</label>
                   <input
@@ -678,15 +798,32 @@ export default function PurchaseSample() {
               ))}
             </div>
           </fieldset>}
+          <SampleSellerSelect sellers={sellers} sellerId={editSellerId} savedName={editing.supplier_name} onChange={setEditSellerId} />
           <div className="space-y-3 max-h-[45vh] overflow-y-auto pr-1">
             {editItems.map((item, index) => (
               <div key={item.id || `edit-new-${index}`} className="border rounded-lg p-3 bg-gray-50/50 space-y-2">
-                <input type="text" value={item.product_name_manual} onChange={(e) => setEditItems((prev) => prev.map((v, i) => i === index ? { ...v, product_name_manual: e.target.value } : v))} className="w-full px-3 py-2 border rounded-lg text-sm" placeholder="ชื่อสินค้าตัวอย่าง" />
-                <div className="grid grid-cols-3 gap-2">
+                <label className="block text-xs text-gray-500">
+                  ชื่อสินค้า
+                  <input type="text" value={item.product_name_manual} onChange={(e) => setEditItems((prev) => prev.map((v, i) => i === index ? { ...v, product_name_manual: e.target.value } : v))} className="mt-0.5 w-full px-3 py-2 border rounded-lg text-sm" placeholder="ชื่อสินค้าตัวอย่าง" />
+                </label>
+                <div className="grid grid-cols-[4rem_minmax(0,1fr)_auto] items-end gap-2 sm:grid-cols-[5.5rem_minmax(0,1fr)_auto]">
                   <div><label className="block text-xs text-gray-500 mb-0.5">จำนวน</label><input type="number" min={1} value={item.qty} onChange={(e) => setEditItems((prev) => prev.map((v, i) => i === index ? { ...v, qty: Number(e.target.value) || 1 } : v))} className="w-full px-2 py-1.5 border rounded-lg text-sm" /></div>
                   <div><label className="block text-xs text-gray-500 mb-0.5">หมายเหตุสินค้าก่อนทดสอบ</label><input type="text" value={item.note} onChange={(e) => setEditItems((prev) => prev.map((v, i) => i === index ? { ...v, note: e.target.value } : v))} className="w-full px-2 py-1.5 border rounded-lg text-sm" placeholder="รายละเอียดสินค้าตอนรับเข้า (ถ้ามี)" /></div>
-                  <div className="flex items-end"><button type="button" onClick={() => setEditItems((prev) => prev.filter((_, i) => i !== index))} disabled={editItems.length === 1 || !!item.id && !!(editing.inv_sample_items || []).find((v) => v.id === item.id)?.converted_product_id} className="w-full px-2 py-1.5 bg-red-50 text-red-600 rounded-lg hover:bg-red-100 text-sm disabled:opacity-30">ลบ</button></div>
+                  <button
+                    type="button"
+                    onClick={() => setEditItems((prev) => prev.filter((_, i) => i !== index))}
+                    disabled={editItems.length === 1 || !!item.id && !!(editing.inv_sample_items || []).find((v) => v.id === item.id)?.converted_product_id}
+                    className="px-3 py-1.5 bg-red-50 text-red-600 rounded-lg hover:bg-red-100 text-sm disabled:opacity-30"
+                  >
+                    ลบ
+                  </button>
                 </div>
+                {canManageCost && (
+                  <SampleCostInput
+                    value={item.unitCost}
+                    onChange={(unitCost) => setEditItems((prev) => prev.map((value, i) => i === index ? { ...value, unitCost } : value))}
+                  />
+                )}
                 <div><label className="block text-xs text-gray-500 mb-0.5">รูปถ่าย</label><input type="file" accept="image/*" onChange={(e) => { const file = e.target.files?.[0]; if (!file) return; setEditItems((prev) => prev.map((v, i) => i === index ? { ...v, image_file: file, image_preview: URL.createObjectURL(file) } : v)); e.target.value = '' }} className="w-full text-xs" />{item.image_preview && <img src={item.image_preview} alt="" className="mt-2 w-20 h-20 object-cover rounded border" />}</div>
               </div>
             ))}
@@ -698,7 +835,7 @@ export default function PurchaseSample() {
       </Modal>
 
       {/* Detail Modal */}
-      <Modal open={!!viewing} onClose={() => setViewing(null)} contentClassName="max-w-4xl">
+      <Modal open={!!viewing} onClose={() => setViewing(null)} contentClassName="max-w-7xl">
         <div className="p-6 space-y-5">
           {detailLoading ? (
             <div className="flex justify-center py-12">
@@ -722,6 +859,10 @@ export default function PurchaseSample() {
                 <div className="bg-gray-50 rounded-lg p-3">
                   <div className="text-gray-500 text-xs">ชื่อเรียกสินค้า</div>
                   <div className="font-medium">{viewing.sample_label || '-'}</div>
+                </div>
+                <div className="bg-gray-50 rounded-lg p-3">
+                  <div className="text-gray-500 text-xs">ชื่อผู้ขาย</div>
+                  <div className="font-medium">{viewing.supplier_name || '-'}</div>
                 </div>
                 <div className="bg-gray-50 rounded-lg p-3">
                   <div className="text-gray-500 text-xs">วันที่รับ</div>
@@ -772,7 +913,9 @@ export default function PurchaseSample() {
                     <tr className="bg-gray-50 border-b">
                       <th className="px-3 py-2.5 text-left font-semibold text-gray-600 w-14">รูป</th>
                       <th className="px-3 py-2.5 text-left font-semibold text-gray-600">สินค้า</th>
+                      {viewing.status === 'converted' && <th className="px-3 py-2.5 text-left font-semibold text-gray-600">รหัสสินค้า</th>}
                       <th className="px-3 py-2.5 text-right font-semibold text-gray-600">จำนวน</th>
+                      {canManageCost && <th className="px-3 py-2.5 text-right font-semibold text-gray-600">ต้นทุนต่อหน่วย (บาท)</th>}
                       <th className="px-3 py-2.5 text-center font-semibold text-gray-600">ผลทดสอบ</th>
                       <th className="px-3 py-2.5 text-left font-semibold text-gray-600">หมายเหตุก่อนทดสอบ</th>
                       <th className="px-3 py-2.5 text-left font-semibold text-gray-600">หมายเหตุหลังทดสอบ</th>
@@ -782,13 +925,14 @@ export default function PurchaseSample() {
                     </tr>
                   </thead>
                   <tbody className="divide-y">
-                    {(viewing.inv_sample_items || []).map((item: any) => {
+                    {(viewing.inv_sample_items || []).map((item) => {
                       const prod = item.pr_products
                       const imgUrl = item.image_url || (prod ? getPublicUrl(PRODUCT_IMAGES_BUCKET, prod.product_code) : '')
                       const displayName = prod
                         ? `${prod.product_code} - ${prod.product_name}`
                         : item.product_name_manual || '-'
                       const qtyValue = Number(item.qty)
+                      const unitCost = item.inv_sample_item_costs?.unit_cost
                       const testResult = item.item_test_result
                       return (
                         <tr key={item.id}>
@@ -804,7 +948,13 @@ export default function PurchaseSample() {
                             </div>
                           </td>
                           <td className="px-3 py-2 font-medium">{displayName}</td>
+                          {viewing.status === 'converted' && <td className="px-3 py-2 whitespace-nowrap">{item.sample_converted_product_code ?? '-'}</td>}
                           <td className="px-3 py-2 text-right">{Number.isFinite(qtyValue) ? qtyValue.toLocaleString() : '-'}</td>
+                          {canManageCost && (
+                            <td className="px-3 py-2 text-right">
+                              {formatSampleCost(unitCost)}
+                            </td>
+                          )}
                           <td className="px-3 py-2 text-center">
                             {testResult === 'passed' ? (
                               <span className="inline-block px-2 py-0.5 rounded-full text-xs font-semibold bg-green-100 text-green-800">ผ่าน</span>

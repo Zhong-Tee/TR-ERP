@@ -149,7 +149,7 @@ const menuItems: MenuItem[] = [
   },
   {
     key: 'sales-reports',
-    label: 'รายงานยอดขาย',
+    label: 'รายงาน',
     icon: <FiBarChart2 className="w-6 h-6" />,
     path: '/sales-reports',
     roles: ['superadmin', 'admin', 'sales-tr'],

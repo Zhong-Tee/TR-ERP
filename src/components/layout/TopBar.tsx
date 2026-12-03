@@ -151,7 +151,7 @@ export default function TopBar({ sidebarOpen, onToggleSidebar }: TopBarProps) {
     if (path.startsWith('/cartoon-patterns')) return 'ลายการ์ตูน'
     if (path.startsWith('/warehouse')) return 'คลัง'
     if (path.startsWith('/purchase')) return 'สั่งซื้อ'
-    if (path.startsWith('/sales-reports')) return 'รายงานยอดขาย'
+    if (path.startsWith('/sales-reports')) return 'รายงาน'
     if (path.startsWith('/kpi')) return 'KPI'
     if (path.startsWith('/hr')) return 'HR'
     if (path.startsWith('/knowledge-hub')) return 'Knowledge Hub'

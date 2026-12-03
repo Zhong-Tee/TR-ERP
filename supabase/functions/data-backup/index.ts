@@ -58,6 +58,7 @@ const TRANSACTIONAL_TABLES = [
   'inv_audit_count_logs',
   'inv_adjustment_items',
   'inv_return_items',
+  'inv_sample_item_costs',
   'inv_sample_items',
   'wms_requisition_items',
   'wms_return_requisition_items',

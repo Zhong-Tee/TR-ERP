@@ -553,6 +553,8 @@ export interface InventorySampleItem {
   qty: number
   note?: string | null
   converted_product_id?: string | null
+  sample_converted_product_code?: string | null
+  inv_sample_item_costs?: { unit_cost: number | null } | null
   item_test_result?: string | null
   item_test_note?: string | null
   created_at: string

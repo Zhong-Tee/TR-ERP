@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { supabase } from '../../lib/supabase'
 
 interface TrialSummary {
@@ -19,6 +19,18 @@ interface TrialSummary {
   gross_margin_pct: number
   movement_count: number
   product_count: number
+  channels: ChannelRow[]
+}
+
+interface ChannelRow {
+  channel_code: string | null
+  channel_name: string
+  gross_sales: number
+  refunds_approved: number
+  net_sales: number
+  cogs: number
+  gross_profit: number
+  gross_margin_pct: number
 }
 
 interface ProductRow {
@@ -56,67 +68,80 @@ function fmtPct(v: number): string {
   return `${v.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`
 }
 
+function formatPeriodDate(date: string) {
+  return new Date(`${date}T00:00:00+07:00`).toLocaleDateString('th-TH', {
+    timeZone: 'Asia/Bangkok', day: 'numeric', month: 'short', year: 'numeric',
+  })
+}
+
 export default function TrialBalanceSection() {
-  const now = new Date()
-  const [year, setYear] = useState(now.getFullYear())
-  const [month, setMonth] = useState(now.getMonth() + 1)
+  const [today] = useState(() => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Bangkok' }))
+  const currentYear = Number(today.slice(0, 4))
+  const [year, setYear] = useState(currentYear)
+  const [month, setMonth] = useState(() => Number(today.slice(5, 7)))
+  const [periodMode, setPeriodMode] = useState<'month' | 'range'>('month')
+  const [rangeStart, setRangeStart] = useState(`${today.slice(0, 7)}-01`)
+  const [rangeEnd, setRangeEnd] = useState(today)
   const [summary, setSummary] = useState<TrialSummary | null>(null)
+  const [loadedSummaryKey, setLoadedSummaryKey] = useState('')
   const [products, setProducts] = useState<ProductRow[]>([])
   const [loading, setLoading] = useState(false)
   const [prodLoading, setProdLoading] = useState(false)
   const [showProducts, setShowProducts] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [productsError, setProductsError] = useState<string | null>(null)
+  const [reloadCount, setReloadCount] = useState(0)
   const [sortCol, setSortCol] = useState<keyof ProductRow>('product_code')
   const [sortAsc, setSortAsc] = useState(true)
 
-  const thaiYear = year + 543
+  const yearOptions = Array.from({ length: 5 }, (_, i) => currentYear - i)
+  const startDate = periodMode === 'month' ? `${year}-${String(month).padStart(2, '0')}-01` : rangeStart
+  const endDate = periodMode === 'month' ? new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10) : rangeEnd
+  const validPeriod = Boolean(startDate && endDate && startDate <= endDate)
+  const summaryKey = `${startDate}/${endDate}/${reloadCount}`
+  const periodLabel = validPeriod && periodMode === 'range'
+    ? `${formatPeriodDate(startDate)} – ${formatPeriodDate(endDate)}`
+    : `${THAI_MONTHS[month - 1]} พ.ศ. ${year + 543}`
 
-  const yearOptions = useMemo(() => {
-    const current = now.getFullYear()
-    return Array.from({ length: 5 }, (_, i) => current - i)
-  }, [])
-
-  const loadSummary = useCallback(async () => {
+  useEffect(() => {
+    if (!validPeriod) return
+    const request = new AbortController()
     setLoading(true)
     setError(null)
-    try {
+    async function loadSummary() {
       const { data, error: err } = await supabase.rpc('rpc_trial_balance_summary', {
-        p_year: year,
-        p_month: month,
-      })
-      if (err) throw err
-      setSummary(data as TrialSummary)
-    } catch (e: any) {
-      setError(e.message)
-      setSummary(null)
-    } finally {
+        p_start_date: startDate,
+        p_end_date: endDate,
+      }).abortSignal(request.signal)
+      if (request.signal.aborted) return
+      setError(err?.code === '57014' ? 'โหลดงบต้นทุนขายเกินเวลาที่กำหนด กรุณาลองใหม่' : err?.message ?? null)
+      setSummary(err ? null : data as TrialSummary)
+      setLoadedSummaryKey(err ? '' : summaryKey)
       setLoading(false)
     }
-  }, [year, month])
+    void loadSummary()
+    return () => request.abort()
+  }, [startDate, endDate, validPeriod, summaryKey])
 
-  const loadProducts = useCallback(async () => {
+  useEffect(() => {
+    if (!validPeriod || !showProducts || loadedSummaryKey !== summaryKey) return
+    const request = new AbortController()
     setProdLoading(true)
-    try {
+    setProductsError(null)
+    setProducts([])
+    async function loadProducts() {
       const { data, error: err } = await supabase.rpc('rpc_trial_balance_products', {
-        p_year: year,
-        p_month: month,
-      })
-      if (err) throw err
-      setProducts((data as ProductRow[]) || [])
-    } catch {
-      setProducts([])
-    } finally {
+        p_start_date: startDate,
+        p_end_date: endDate,
+      }).abortSignal(request.signal)
+      if (request.signal.aborted) return
+      setProductsError(err?.message ?? null)
+      setProducts(err ? [] : (data as ProductRow[]) || [])
       setProdLoading(false)
     }
-  }, [year, month])
-
-  useEffect(() => {
-    loadSummary()
-  }, [loadSummary])
-
-  useEffect(() => {
-    if (showProducts) loadProducts()
-  }, [showProducts, loadProducts])
+    void loadProducts()
+    return () => request.abort()
+  }, [startDate, endDate, validPeriod, showProducts, loadedSummaryKey, summaryKey])
 
   const verified = useMemo(() => {
     if (!summary) return null
@@ -183,41 +208,51 @@ export default function TrialBalanceSection() {
 
   return (
     <div className="space-y-6">
-      {/* Month/Year selector */}
       <div className="flex flex-wrap items-center gap-3">
-        <label className="font-semibold text-gray-700">เลือกงวด:</label>
-        <select
-          value={month}
-          onChange={(e) => setMonth(Number(e.target.value))}
-          className="border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-400 focus:border-blue-400"
-        >
-          {THAI_MONTHS.map((m, i) => (
-            <option key={i} value={i + 1}>{m}</option>
-          ))}
-        </select>
-        <select
-          value={year}
-          onChange={(e) => setYear(Number(e.target.value))}
-          className="border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-400 focus:border-blue-400"
-        >
-          {yearOptions.map((y) => (
-            <option key={y} value={y}>พ.ศ. {y + 543}</option>
-          ))}
-        </select>
-        {summary && (
+        <div role="group" aria-label="รูปแบบช่วงรายงาน" className="inline-flex rounded-lg border border-gray-200 bg-white p-1">
+          <button type="button" aria-pressed={periodMode === 'month'} onClick={() => setPeriodMode('month')} className={`rounded-md px-3 py-1.5 text-sm ${periodMode === 'month' ? 'bg-blue-50 text-blue-800 font-semibold' : 'text-gray-600'}`}>เลือกงวด</button>
+          <button type="button" aria-pressed={periodMode === 'range'} onClick={() => setPeriodMode('range')} className={`rounded-md px-3 py-1.5 text-sm ${periodMode === 'range' ? 'bg-blue-50 text-blue-800 font-semibold' : 'text-gray-600'}`}>ช่วงวันที่</button>
+        </div>
+        {periodMode === 'month' ? (
+          <>
+            <select aria-label="เดือน" value={month} onChange={(e) => setMonth(Number(e.target.value))} className="border border-gray-300 rounded-lg px-3 py-2 text-sm">
+              {THAI_MONTHS.map((name, index) => <option key={name} value={index + 1}>{name}</option>)}
+            </select>
+            <select aria-label="ปี" value={year} onChange={(e) => setYear(Number(e.target.value))} className="border border-gray-300 rounded-lg px-3 py-2 text-sm">
+              {yearOptions.map((y) => <option key={y} value={y}>พ.ศ. {y + 543}</option>)}
+            </select>
+          </>
+        ) : (
+          <>
+            <label className="inline-flex items-center gap-2 text-sm text-gray-700">
+              วันที่เริ่มต้น
+              <input type="date" value={rangeStart} onChange={(e) => setRangeStart(e.target.value)} className="border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm text-gray-700">
+              วันที่สิ้นสุด
+              <input type="date" value={rangeEnd} onChange={(e) => setRangeEnd(e.target.value)} className="border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            </label>
+          </>
+        )}
+        {validPeriod && !loading && summary && (
           <span className="text-sm text-gray-500 ml-2">
             {summary.movement_count} รายการเคลื่อนไหว | {summary.product_count} สินค้า
           </span>
         )}
       </div>
 
-      {error && (
-        <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm">
-          <i className="fas fa-exclamation-triangle mr-2" />{error}
+      {(!validPeriod || error) && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm">
+          <span>{!validPeriod ? 'กรุณาระบุวันที่เริ่มต้นและวันที่สิ้นสุด โดยวันที่เริ่มต้นต้องไม่อยู่หลังวันที่สิ้นสุด' : error}</span>
+          {validPeriod && error && (
+            <button type="button" onClick={() => setReloadCount((count) => count + 1)} className="rounded-md border border-red-200 bg-white px-3 py-1.5 font-medium">
+              ลองใหม่
+            </button>
+          )}
         </div>
       )}
 
-      {loading ? (
+      {!validPeriod ? null : loading ? (
         <div className="flex justify-center py-16">
           <i className="fas fa-spinner fa-spin text-2xl text-blue-500" />
         </div>
@@ -237,7 +272,7 @@ export default function TrialBalanceSection() {
           <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <h3 className="text-base font-bold text-gray-800">สรุปรายได้และกำไรขั้นต้น</h3>
-              <span className="text-xs text-gray-500">รับรู้รายได้ตามวันที่จัดส่ง (shipped_time)</span>
+              <span className="text-xs text-gray-500">ยอดขายตามวันที่ตัดสต๊อก · ยอดคืนเงินตามวันที่จัดส่ง</span>
             </div>
             <div className="grid grid-cols-2 lg:grid-cols-7 gap-4">
               {profitCards.map((c) => (
@@ -267,15 +302,52 @@ export default function TrialBalanceSection() {
             </div>
           </div>
 
+          <section className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">
+            <div className="px-6 py-4 border-b border-gray-100">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-base font-bold text-gray-800">ยอดขายและต้นทุนตามช่องทางขาย</h3>
+                <span className="text-sm font-medium text-gray-600">{periodLabel}</span>
+              </div>
+              <p className="text-xs text-gray-500 mt-1">ต้นทุนในตารางเป็นต้นทุนขายจากลูกค้า</p>
+            </div>
+            {summary.channels.length === 0 ? (
+              <p className="px-6 py-6 text-sm text-gray-500">ไม่มีข้อมูลช่องทางขายในช่วงที่เลือก</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm whitespace-nowrap">
+                  <thead className="bg-gray-50 text-gray-600">
+                    <tr>
+                      <th scope="col" className="px-4 py-3 text-left">ช่องทางขาย</th>
+                      {['ยอดขายรวม (รวม VAT)', 'คืนเงินอนุมัติ', 'ยอดขายสุทธิ', 'ต้นทุนขาย', 'กำไรขั้นต้น', 'GP%'].map((label) => (
+                        <th key={label} scope="col" className="px-4 py-3 text-right">{label}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {summary.channels.map((channel) => (
+                      <tr key={channel.channel_code ?? ''} className="text-gray-700">
+                        <th scope="row" className="px-4 py-3 text-left font-medium">{channel.channel_name}</th>
+                        <td className="px-4 py-3 text-right tabular-nums">{fmt(channel.gross_sales)}</td>
+                        <td className="px-4 py-3 text-right tabular-nums">{fmt(channel.refunds_approved)}</td>
+                        <td className="px-4 py-3 text-right tabular-nums">{fmt(channel.net_sales)}</td>
+                        <td className="px-4 py-3 text-right tabular-nums">{fmt(channel.cogs)}</td>
+                        <td className="px-4 py-3 text-right tabular-nums">{fmt(channel.gross_profit)}</td>
+                        <td className="px-4 py-3 text-right tabular-nums">{channel.net_sales === 0 ? '–' : fmtPct(channel.gross_margin_pct)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
           {/* Trial balance table */}
           <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">
             <div className="px-6 py-4 border-b border-gray-100 bg-gray-50/60">
-              <h3 className="text-lg font-bold text-gray-800">
-                งบทดลองสินค้าคงเหลือ
-              </h3>
-              <p className="text-sm text-gray-500 mt-0.5">
-                {THAI_MONTHS[month - 1]} พ.ศ. {thaiYear}
-              </p>
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-lg font-bold text-gray-800">งบทดลองสินค้าคงเหลือ</h3>
+                <span className="text-sm font-medium text-gray-600">{periodLabel}</span>
+              </div>
               <p className="text-xs text-gray-400 mt-1">
                 ยอดขายสุทธิ = ยอดขายรวม (รวม VAT) ÷ 1.07 (ไม่หักคืนเงินอนุมัติ)
               </p>
@@ -369,6 +441,8 @@ export default function TrialBalanceSection() {
                   <div className="flex justify-center py-10">
                     <i className="fas fa-spinner fa-spin text-xl text-blue-500" />
                   </div>
+                ) : productsError ? (
+                  <div role="alert" className="px-6 py-5 text-sm text-red-700">{productsError}</div>
                 ) : products.length === 0 ? (
                   <div className="text-center text-gray-400 py-10">ไม่มีข้อมูล</div>
                 ) : (

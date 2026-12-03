@@ -33,7 +33,7 @@ const Products = lazy(() => import('./pages/Products'))
 const ProductsInactive = lazy(() => import('./pages/ProductsInactive'))
 const ProductInformation = lazy(() => import('./pages/ProductInformation'))
 const CartoonPatterns = lazy(() => import('./pages/CartoonPatterns'))
-const SalesReports = lazy(() => import('./pages/SalesReports'))
+const Reports = lazy(() => import('./pages/Reports'))
 const KPIDashboard = lazy(() => import('./pages/KPI'))
 const Settings = lazy(() => import('./pages/Settings'))
 const Warehouse = lazy(() => import('./pages/Warehouse'))
@@ -620,7 +620,7 @@ function AppRoutes() {
         element={
           <ProtectedRoute allowedRoles={['superadmin', 'admin', 'sales-tr']}>
             <Layout>
-              <SalesReports />
+              <Reports />
             </Layout>
           </ProtectedRoute>
         }

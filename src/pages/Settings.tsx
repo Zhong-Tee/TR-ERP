@@ -840,8 +840,8 @@ export default function Settings() {
     { key: 'purchase-po', label: 'PO (ใบสั่งซื้อ)', group: 'purchase' },
     { key: 'purchase-gr', label: 'GR (ใบรับสินค้า)', group: 'purchase' },
     { key: 'purchase-sample', label: 'สินค้าตัวอย่าง', group: 'purchase' },
-    // ── รายงานยอดขาย ──
-    { key: 'sales-reports', label: 'รายงานยอดขาย', group: '' },
+    // ── รายงาน ──
+    { key: 'sales-reports', label: 'รายงาน', group: '' },
     // ── KPI ──
     { key: 'kpi', label: 'KPI', group: '' },
     // ── HR ──

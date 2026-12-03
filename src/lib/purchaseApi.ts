@@ -690,12 +690,15 @@ export async function loadPODetailWithItems(poId: string) {
 export interface SampleListFilters {
   status?: string
   search?: string
+  includeCosts?: boolean
 }
 
 export async function loadSamples(filters: SampleListFilters = {}): Promise<InventorySample[]> {
   let q = supabase
     .from('inv_samples')
-    .select('*, inv_sample_items(id)')
+    .select(filters.includeCosts
+      ? '*, inv_sample_items(id, inv_sample_item_costs(unit_cost))'
+      : '*, inv_sample_items(id)')
     .order('created_at', { ascending: false })
 
   if (filters.status && filters.status !== 'all') {
@@ -737,7 +740,9 @@ export async function loadSampleDetail(sampleId: string) {
       *,
       inv_sample_items(
         *,
-        pr_products:pr_products!inv_sample_items_product_id_fkey(id, product_code, product_name, product_name_cn)
+        pr_products:pr_products!inv_sample_items_product_id_fkey(id, product_code, product_name, product_name_cn),
+        sample_converted_product_code,
+        inv_sample_item_costs(unit_cost)
       )
     `)
     .eq('id', sampleId)
@@ -750,10 +755,12 @@ export interface CreateSampleInput {
   items: {
     product_name_manual?: string
     image_url?: string
+    unit_cost?: number | null
     qty: number
     note?: string
   }[]
   sampleLabel: string
+  sellerId?: string | null
   note?: string
   userId?: string
   receiptStatus: 'pending_receipt' | 'received'
@@ -767,6 +774,7 @@ export async function createSample(input: CreateSampleInput) {
     p_note: input.note || null,
     p_user_id: input.userId || null,
     p_receipt_status: input.receiptStatus,
+    ...(input.sellerId !== undefined && { p_seller_id: input.sellerId }),
   })
   if (error) throw error
   return data as { id: string; sample_no: string }
@@ -784,6 +792,7 @@ export async function updateSample(input: UpdateSampleInput) {
     p_sample_label: input.sampleLabel,
     p_note: input.note || null,
     p_receipt_status: input.receiptStatus,
+    ...(input.sellerId !== undefined && { p_seller_id: input.sellerId }),
   })
   if (error) throw error
 }

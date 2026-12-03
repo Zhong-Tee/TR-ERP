@@ -1,4 +1,8 @@
-import { useEffect, useState, useMemo, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
+import { Link } from 'react-router-dom'
+import { useAuthContext } from '../contexts/AuthContext'
+import SalesTargetModal from '../components/dashboard/SalesTargetModal'
+import { bangkokDate, bangkokMidnight, formatPercent, nextCalendarDate, salesPeriods, salesPeriodStart, type SalesPeriod } from '../lib/salesPeriods'
 import { supabase } from '../lib/supabase'
 import { fetchAllSupabasePagesResult } from '../lib/supabasePagination'
 import {
@@ -11,13 +15,13 @@ import {
   FiArchive,
   FiBarChart2,
   FiRefreshCw,
+  FiClipboard,
 } from 'react-icons/fi'
 
 interface OrderRow {
   status: string
   total_amount: number
   channel_code: string
-  entry_date: string
 }
 
 interface TopOrder {
@@ -29,9 +33,76 @@ interface TopOrder {
   customer_name: string
 }
 
-interface IssueRow {
-  id: string
-  status: string
+const REFRESH_INTERVAL_MS = 5 * 60 * 1000
+
+function summarizeDashboard(
+  orders: OrderRow[],
+  products: { product_category: string | null }[],
+  issues: { status: string }[],
+  orderItems: { product_name: string; quantity: number }[],
+) {
+  const statuses = new Map<string, number>()
+  const channels = new Map<string, { count: number; revenue: number }>()
+  let totalRevenue = 0
+  let billCount = 0
+  for (const order of orders) {
+    statuses.set(order.status, (statuses.get(order.status) ?? 0) + 1)
+    if (order.status === 'ยกเลิก') continue
+    const revenue = Number(order.total_amount) || 0
+    const channel = order.channel_code || 'N/A'
+    const totals = channels.get(channel) ?? { count: 0, revenue: 0 }
+    totals.count += 1
+    totals.revenue += revenue
+    channels.set(channel, totals)
+    totalRevenue += revenue
+    billCount += 1
+  }
+
+  const categories = new Map<string, number>()
+  for (const product of products) {
+    const category = product.product_category || 'ไม่ระบุ'
+    categories.set(category, (categories.get(category) ?? 0) + 1)
+  }
+  const quantities = new Map<string, number>()
+  for (const item of orderItems) {
+    const name = item.product_name || 'ไม่ระบุ'
+    quantities.set(name, (quantities.get(name) ?? 0) + (Number(item.quantity) || 0))
+  }
+  const byCount = (a: [string, number], b: [string, number]) => b[1] - a[1]
+  const countStatus = (statusesToCount: string[]) => statusesToCount.reduce(
+    (total, status) => total + (statuses.get(status) ?? 0), 0,
+  )
+
+  return {
+    stats: {
+      totalOrders: orders.length,
+      totalRevenue,
+      shipped: statuses.get('จัดส่งแล้ว') ?? 0,
+      pending: countStatus(['รอลงข้อมูล', 'รอตรวจคำสั่งซื้อ', 'ลงข้อมูลเสร็จสิ้น']),
+      production: countStatus(['ใบสั่งงาน', 'ย้ายจากใบงาน', 'ใบงานกำลังผลิต']),
+      cancelled: statuses.get('ยกเลิก') ?? 0,
+      totalProducts: products.length,
+      openIssues: issues.filter((issue) => issue.status === 'On').length,
+      avgOrderValue: billCount ? totalRevenue / billCount : 0,
+    },
+    statusBreakdown: [...statuses].sort(byCount),
+    channelBreakdown: [...channels].sort((a, b) => b[1].revenue - a[1].revenue).slice(0, 8),
+    categoryBreakdown: [...categories].sort(byCount),
+    totalCategoryProducts: products.length,
+    topSellingProducts: [...quantities].sort(byCount).slice(0, 10),
+  }
+}
+
+type DashboardSnapshot = ReturnType<typeof summarizeDashboard> & {
+  topOrders: TopOrder[]
+  claimCount: number | null
+  loadedAt: number
+}
+
+type RangeState = {
+  data?: DashboardSnapshot
+  loading?: boolean
+  error?: string
 }
 
 const STATUS_COLORS: Record<string, string> = {
@@ -59,195 +130,255 @@ function formatCurrency(n: number) {
   return '฿' + n.toLocaleString('th-TH', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
 }
 
-function toLocalDate(d: Date) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+export default function Dashboard() {
+  const { user } = useAuthContext()
+  const [period, setPeriod] = useState<SalesPeriod>('month')
+  const [today, setToday] = useState(bangkokDate)
+
+  useEffect(() => {
+    const interval = setInterval(() => setToday(bangkokDate()), 60_000)
+    return () => clearInterval(interval)
+  }, [])
+
+  return <DashboardContent key={`${user?.id}/${user?.role}/${today}`} today={today} period={period}
+    onSelectPeriod={(next) => { setToday(bangkokDate()); setPeriod(next) }} />
 }
 
-export default function Dashboard() {
-  const [orders, setOrders] = useState<OrderRow[]>([])
-  const [topOrders, setTopOrders] = useState<TopOrder[]>([])
-  const [products, setProducts] = useState<{ id: string; product_category: string | null }[]>([])
-  const [issues, setIssues] = useState<IssueRow[]>([])
-  const [orderItems, setOrderItems] = useState<{ product_name: string; quantity: number }[]>([])
-  const [loading, setLoading] = useState(true)
-  const [lastLoaded, setLastLoaded] = useState<Date | null>(null)
+function DashboardContent({ today, period, onSelectPeriod }: {
+  today: string
+  period: SalesPeriod
+  onSelectPeriod: (period: SalesPeriod) => void
+}) {
+  const { user } = useAuthContext()
+  const [ranges, setRanges] = useState<Record<string, RangeState>>({})
+  const [goals, setGoals] = useState<Partial<Record<SalesPeriod, number>> | null>(null)
+  const [targetModalOpen, setTargetModalOpen] = useState(false)
+  const requests = useRef(new Map<string, AbortController>())
+  const targetRequest = useRef<AbortController | null>(null)
+  const dateFrom = salesPeriodStart(period, today)
+  const { data, loading, error: loadError } = ranges[dateFrom] ?? {}
+  const lastLoaded = data ? new Date(data.loadedAt) : null
+  const goal = Number(goals?.[period]) || 0
+  const canEditTarget = user?.role === 'admin' || user?.role === 'superadmin'
+  const canOpenReport = canEditTarget || user?.role === 'sales-tr'
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
+  const refreshGoals = useCallback(async () => {
+    targetRequest.current?.abort()
+    const request = new AbortController()
+    targetRequest.current = request
     try {
-      const [ordersRes, topOrdersRes, productsRes, issuesRes, itemsRes] = await Promise.all([
+      const latestGoals = await Promise.all(salesPeriods.map(async ({ key }) => {
+        const { data: row, error } = await supabase.from('sales_targets').select('amount')
+          .eq('period', key)
+          .lte('period_start', today)
+          .order('period_start', { ascending: false })
+          .limit(1)
+          .abortSignal(request.signal)
+          .maybeSingle()
+        if (error) throw error
+        return [key, row?.amount] as const
+      }))
+      if (!request.signal.aborted) setGoals(Object.fromEntries(latestGoals))
+    } catch (error) {
+      if (!request.signal.aborted) console.error('Dashboard targets load failed:', error)
+    }
+  }, [today])
+
+  const loadData = useCallback(async (dateFrom: string) => {
+    const pending = requests.current
+    if (pending.has(dateFrom)) return
+    const request = new AbortController()
+    const { signal } = request
+    pending.set(dateFrom, request)
+    setRanges((previous) => ({ ...previous, [dateFrom]: { data: previous[dateFrom]?.data, loading: true } }))
+
+    try {
+      const [ordersRes, topOrdersRes, productsRes, issuesRes, itemsRes, claimsRes] = await Promise.all([
         fetchAllSupabasePagesResult((from, to) => supabase
           .from('or_orders')
-          .select('id, status, total_amount, channel_code, entry_date')
+          .select('status, total_amount, channel_code')
+          .gte('entry_date', dateFrom)
+          .lte('entry_date', today)
           .order('id', { ascending: true })
-          .range(from, to)),
+          .range(from, to).abortSignal(signal)),
         // Top 10 revenue orders (small, specific query)
         supabase
           .from('or_orders')
           .select('id, bill_no, status, total_amount, channel_code, customer_name')
           .neq('status', 'ยกเลิก')
+          .gte('entry_date', dateFrom)
+          .lte('entry_date', today)
           .order('total_amount', { ascending: false })
-          .limit(10),
+          .limit(10).abortSignal(signal),
         fetchAllSupabasePagesResult((from, to) => supabase
           .from('pr_products')
-          .select('id, product_category')
+          .select('product_category')
           .eq('is_active', true)
           .order('id', { ascending: true })
-          .range(from, to)),
+          .range(from, to).abortSignal(signal)),
         supabase
           .from('or_issues')
-          .select('id, status'),
+          .select('status').abortSignal(signal),
         fetchAllSupabasePagesResult((from, to) => supabase
           .from('or_order_items')
-          .select('id, product_name, quantity')
+          .select('product_name, quantity, or_orders!inner(entry_date)')
+          .gte('or_orders.entry_date', dateFrom)
+          .lte('or_orders.entry_date', today)
           .order('id', { ascending: true })
-          .range(from, to)),
+          .range(from, to).abortSignal(signal)),
+        supabase.from('or_claim_requests').select('id', { count: 'exact', head: true })
+          .neq('status', 'draft')
+          .gte('created_at', bangkokMidnight(dateFrom))
+          .lt('created_at', bangkokMidnight(nextCalendarDate(today))).abortSignal(signal),
       ])
-      if (ordersRes.data) setOrders(ordersRes.data as OrderRow[])
-      if (topOrdersRes.data) setTopOrders(topOrdersRes.data as TopOrder[])
-      if (productsRes.data) setProducts(productsRes.data)
-      if (issuesRes.data) setIssues(issuesRes.data as IssueRow[])
-      if (itemsRes.data) setOrderItems(itemsRes.data as { product_name: string; quantity: number }[])
-      setLastLoaded(new Date())
-    } catch (e) {
-      console.error('Dashboard load failed:', e)
+      if (signal.aborted) return
+      const failed = [ordersRes, topOrdersRes, productsRes, issuesRes, itemsRes].find((result) => result.error)
+      if (failed?.error) throw failed.error
+      const summary = summarizeDashboard(ordersRes.data ?? [], productsRes.data ?? [], issuesRes.data ?? [], itemsRes.data ?? [])
+      const snapshot = {
+        ...summary,
+        topOrders: topOrdersRes.data ?? [],
+        claimCount: claimsRes.error ? null : claimsRes.count,
+        loadedAt: Date.now(),
+      }
+      setRanges((previous) => ({ ...previous, [dateFrom]: { data: snapshot } }))
+    } catch (error) {
+      if (signal.aborted) return
+      console.error('Dashboard load failed:', error)
+      setRanges((previous) => ({
+        ...previous,
+        [dateFrom]: { data: previous[dateFrom]?.data, error: 'โหลดข้อมูล Dashboard ไม่สำเร็จ กรุณารีเฟรชอีกครั้ง' },
+      }))
     } finally {
-      setLoading(false)
+      if (pending.get(dateFrom) === request) pending.delete(dateFrom)
+    }
+  }, [today])
+
+  useEffect(() => {
+    const pending = requests.current
+    return () => {
+      for (const request of pending.values()) request.abort()
+      pending.clear()
+      targetRequest.current?.abort()
     }
   }, [])
 
   useEffect(() => {
-    loadData()
-  }, [loadData])
+    void refreshGoals()
+  }, [refreshGoals])
 
-  // Auto-refresh every 5 minutes
+  const loadedAt = data?.loadedAt
   useEffect(() => {
-    const interval = setInterval(loadData, 5 * 60 * 1000)
+    if (!loadedAt || Date.now() - loadedAt >= REFRESH_INTERVAL_MS) void loadData(dateFrom)
+  }, [dateFrom, loadedAt, loadData])
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (document.hidden) return
+      void loadData(dateFrom)
+      void refreshGoals()
+    }, REFRESH_INTERVAL_MS)
     return () => clearInterval(interval)
-  }, [loadData])
-
-  const today = toLocalDate(new Date())
-
-  const stats = useMemo(() => {
-    const totalOrders = orders.length
-    const todayOrders = orders.filter((o) => o.entry_date === today).length
-    const nonCancelled = orders.filter((o) => o.status !== 'ยกเลิก')
-    const totalRevenue = nonCancelled.reduce((sum, o) => sum + (Number(o.total_amount) || 0), 0)
-    const todayRevenue = nonCancelled
-      .filter((o) => o.entry_date === today)
-      .reduce((sum, o) => sum + (Number(o.total_amount) || 0), 0)
-    const shipped = orders.filter((o) => o.status === 'จัดส่งแล้ว').length
-    const pending = orders.filter((o) =>
-      ['รอลงข้อมูล', 'รอตรวจคำสั่งซื้อ', 'ลงข้อมูลเสร็จสิ้น'].includes(o.status)
-    ).length
-    const production = orders.filter((o) =>
-      ['ใบสั่งงาน', 'ย้ายจากใบงาน', 'ใบงานกำลังผลิต'].includes(o.status)
-    ).length
-    const cancelled = orders.filter((o) => o.status === 'ยกเลิก').length
-    const totalProducts = products.length
-    const openIssues = issues.filter((i) => i.status === 'On').length
-    const avgOrderValue = nonCancelled.length > 0 ? totalRevenue / nonCancelled.length : 0
-    return { totalOrders, todayOrders, totalRevenue, todayRevenue, shipped, pending, production, cancelled, totalProducts, openIssues, avgOrderValue }
-  }, [orders, products, issues, today])
-
-  const statusBreakdown = useMemo(() => {
-    const map: Record<string, number> = {}
-    orders.forEach((o) => {
-      map[o.status] = (map[o.status] || 0) + 1
-    })
-    return Object.entries(map).sort((a, b) => b[1] - a[1])
-  }, [orders])
-
-  const channelBreakdown = useMemo(() => {
-    const map: Record<string, { count: number; revenue: number }> = {}
-    orders.filter((o) => o.status !== 'ยกเลิก').forEach((o) => {
-      const ch = o.channel_code || 'N/A'
-      if (!map[ch]) map[ch] = { count: 0, revenue: 0 }
-      map[ch].count += 1
-      map[ch].revenue += Number(o.total_amount) || 0
-    })
-    return Object.entries(map).sort((a, b) => b[1].revenue - a[1].revenue).slice(0, 8)
-  }, [orders])
-
-  const categoryBreakdown = useMemo(() => {
-    const map: Record<string, number> = {}
-    products.forEach((p) => {
-      const cat = p.product_category || 'ไม่ระบุ'
-      map[cat] = (map[cat] || 0) + 1
-    })
-    return Object.entries(map).sort((a, b) => b[1] - a[1])
-  }, [products])
-
-  const totalCategoryProducts = useMemo(
-    () => categoryBreakdown.reduce((sum, [, count]) => sum + count, 0),
-    [categoryBreakdown]
-  )
-
-  const topSellingProducts = useMemo(() => {
-    const map: Record<string, number> = {}
-    orderItems.forEach((item) => {
-      const name = item.product_name || 'ไม่ระบุ'
-      map[name] = (map[name] || 0) + (Number(item.quantity) || 0)
-    })
-    return Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, 10)
-  }, [orderItems])
+  }, [dateFrom, loadData, refreshGoals])
 
   const CATEGORY_COLORS = ['#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#6366F1', '#14B8A6']
 
-  if (loading && !lastLoaded) {
+  const controls = (
+    <div className="flex flex-wrap items-center justify-end gap-3">
+      <div className="mr-auto flex flex-wrap gap-2" role="group" aria-label="ช่วงเวลา Dashboard">
+        {salesPeriods.map(({ key, label }) => (
+          <button key={key} type="button" aria-pressed={period === key} onClick={() => onSelectPeriod(key)}
+            className={`rounded-lg px-4 py-2 text-sm font-medium ${period === key ? 'bg-blue-600 text-white' : 'bg-white border border-gray-200 text-gray-700'}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {canEditTarget && (
+        <button type="button" disabled={!goals || !data} onClick={() => setTargetModalOpen(true)}
+          className="rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-sm font-medium text-blue-700 disabled:opacity-50">
+          ตั้งเป้ายอดขาย
+        </button>
+      )}
+      {lastLoaded && (
+        <span className="text-sm text-gray-400">
+          อัปเดตล่าสุด: {lastLoaded.toLocaleTimeString('th-TH', { timeZone: 'Asia/Bangkok' })}
+        </span>
+      )}
+      <button
+        onClick={() => { void loadData(dateFrom); void refreshGoals() }}
+        disabled={loading}
+        className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-gray-600 bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-50 shadow-sm"
+      >
+        <FiRefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+        รีเฟรช
+      </button>
+    </div>
+  )
+
+  if (!data) {
     return (
-      <div className="flex justify-center items-center py-24">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500"></div>
+      <div className="space-y-6 pt-4">
+        {controls}
+        {loadError ? <p role="alert" className="text-sm text-red-700">{loadError}</p>
+          : <div role="status" className="py-12 text-center text-gray-500">กำลังโหลดข้อมูล…</div>}
       </div>
     )
   }
 
+  const { stats, claimCount, topOrders, statusBreakdown, channelBreakdown, categoryBreakdown,
+    totalCategoryProducts, topSellingProducts } = data
+
   return (
     <div className="space-y-6 pt-4">
-      {/* Refresh bar */}
-      <div className="flex items-center justify-end gap-3">
-        {lastLoaded && (
-          <span className="text-sm text-gray-400">
-            อัปเดตล่าสุด: {lastLoaded.toLocaleTimeString('th-TH')}
-          </span>
-        )}
-        <button
-          onClick={loadData}
-          disabled={loading}
-          className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-gray-600 bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-50 shadow-sm"
-        >
-          <FiRefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          รีเฟรช
-        </button>
-      </div>
-
+      {controls}
+      {loadError && <p role="alert" className="text-sm text-red-700">{loadError}</p>}
       {/* Summary Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-gray-200 p-5 flex items-center gap-4 shadow-sm">
-          <div className="w-12 h-12 rounded-xl bg-blue-100 flex items-center justify-center text-blue-600">
-            <FiPackage className="w-6 h-6" />
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-5">
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="h-9 w-9 shrink-0 sm:h-11 sm:w-11 rounded-xl bg-blue-100 flex items-center justify-center text-blue-600">
+            <FiPackage className="h-5 w-5" />
           </div>
           <div>
             <div className="text-sm text-gray-500 font-medium">ออเดอร์ทั้งหมด</div>
             <div className="text-2xl font-black text-gray-900">{stats.totalOrders.toLocaleString()}</div>
-            <div className="text-xs text-blue-600 font-semibold">+{stats.todayOrders} วันนี้</div>
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-gray-200 p-5 flex items-center gap-4 shadow-sm">
-          <div className="w-12 h-12 rounded-xl bg-green-100 flex items-center justify-center text-green-600">
-            <FiDollarSign className="w-6 h-6" />
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="h-9 w-9 shrink-0 sm:h-11 sm:w-11 rounded-xl bg-green-100 flex items-center justify-center text-green-600">
+            <FiDollarSign className="h-5 w-5" />
           </div>
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="text-sm text-gray-500 font-medium">ยอดขายรวม</div>
             <div className="text-2xl font-black text-gray-900">{formatCurrency(stats.totalRevenue)}</div>
-            <div className="text-xs text-green-600 font-semibold">+{formatCurrency(stats.todayRevenue)} วันนี้</div>
+            {goal > 0 ? (
+              <>
+                <div className="mt-1 flex flex-wrap items-baseline gap-x-1.5">
+                  <strong className="text-lg font-bold leading-none tabular-nums text-emerald-700">
+                    {formatPercent(stats.totalRevenue, goal)}
+                  </strong>
+                  <span className="text-xs text-gray-600">
+                    ของเป้า {goal.toLocaleString('th-TH', { style: 'currency', currency: 'THB', maximumFractionDigits: 2 })}
+                  </span>
+                </div>
+                <progress
+                  className="mt-2 block h-2 w-full appearance-none overflow-hidden rounded-full bg-emerald-100 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-emerald-500 [&::-webkit-progress-bar]:bg-emerald-100 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-emerald-500"
+                  aria-label="ความคืบหน้าเป้ายอดขาย"
+                  max={goal}
+                  value={Math.min(goal, Math.max(0, stats.totalRevenue))}
+                />
+              </>
+            ) : (
+              <div className="text-xs font-semibold text-gray-600">
+                {goals === null ? 'โหลดเป้ายอดขายไม่สำเร็จ' : 'ยังไม่ได้ตั้งเป้ายอดขาย'}
+              </div>
+            )}
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-gray-200 p-5 flex items-center gap-4 shadow-sm">
-          <div className="w-12 h-12 rounded-xl bg-emerald-100 flex items-center justify-center text-emerald-600">
-            <FiTruck className="w-6 h-6" />
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="h-9 w-9 shrink-0 sm:h-11 sm:w-11 rounded-xl bg-emerald-100 flex items-center justify-center text-emerald-600">
+            <FiTruck className="h-5 w-5" />
           </div>
           <div>
             <div className="text-sm text-gray-500 font-medium">จัดส่งแล้ว</div>
@@ -256,33 +387,28 @@ export default function Dashboard() {
           </div>
         </div>
 
-        <div className="grid grid-cols-2 divide-x divide-gray-200 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
-          <div className="flex min-w-0 items-center gap-3 p-4">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-600">
-              <FiAlertCircle className="h-5 w-5" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-sm font-medium text-gray-500">รอดำเนินการ</div>
-              <div className="text-2xl font-black text-gray-900">{stats.pending.toLocaleString()}</div>
-            </div>
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-600">
+            <FiAlertCircle className="h-5 w-5" />
           </div>
-          <div className="flex min-w-0 items-center gap-3 p-4">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-100 text-orange-600">
-              <FiAlertCircle className="h-5 w-5" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-sm font-medium text-gray-500">Issue เปิดอยู่</div>
-              <div className="text-2xl font-black text-gray-900">{stats.openIssues.toLocaleString()}</div>
-            </div>
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-gray-500">รอดำเนินการ</div>
+            <div className="text-2xl font-black text-gray-900">{stats.pending.toLocaleString()}</div>
           </div>
         </div>
-      </div>
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-100 text-orange-600">
+            <FiAlertCircle className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-gray-500">Issue เปิดอยู่</div>
+            <div className="text-2xl font-black text-gray-900">{stats.openIssues.toLocaleString()}</div>
+          </div>
+        </div>
 
-      {/* Second row cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-gray-200 p-5 flex items-center gap-4 shadow-sm">
-          <div className="w-12 h-12 rounded-xl bg-indigo-100 flex items-center justify-center text-indigo-600">
-            <FiCheckCircle className="w-6 h-6" />
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="h-9 w-9 shrink-0 sm:h-11 sm:w-11 rounded-xl bg-indigo-100 flex items-center justify-center text-indigo-600">
+            <FiCheckCircle className="h-5 w-5" />
           </div>
           <div>
             <div className="text-sm text-gray-500 font-medium">กำลังผลิต</div>
@@ -290,9 +416,9 @@ export default function Dashboard() {
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-gray-200 p-5 flex items-center gap-4 shadow-sm">
-          <div className="w-12 h-12 rounded-xl bg-red-100 flex items-center justify-center text-red-600">
-            <FiShoppingBag className="w-6 h-6" />
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="h-9 w-9 shrink-0 sm:h-11 sm:w-11 rounded-xl bg-red-100 flex items-center justify-center text-red-600">
+            <FiShoppingBag className="h-5 w-5" />
           </div>
           <div>
             <div className="text-sm text-gray-500 font-medium">ยกเลิก</div>
@@ -300,9 +426,9 @@ export default function Dashboard() {
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-gray-200 p-5 flex items-center gap-4 shadow-sm">
-          <div className="w-12 h-12 rounded-xl bg-purple-100 flex items-center justify-center text-purple-600">
-            <FiArchive className="w-6 h-6" />
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="h-9 w-9 shrink-0 sm:h-11 sm:w-11 rounded-xl bg-purple-100 flex items-center justify-center text-purple-600">
+            <FiArchive className="h-5 w-5" />
           </div>
           <div>
             <div className="text-sm text-gray-500 font-medium">สินค้าในระบบ</div>
@@ -310,17 +436,33 @@ export default function Dashboard() {
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-gray-200 p-5 flex items-center gap-4 shadow-sm">
-          <div className="w-12 h-12 rounded-xl bg-teal-100 flex items-center justify-center text-teal-600">
-            <FiBarChart2 className="w-6 h-6" />
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="h-9 w-9 shrink-0 sm:h-11 sm:w-11 rounded-xl bg-teal-100 flex items-center justify-center text-teal-600">
+            <FiBarChart2 className="h-5 w-5" />
           </div>
           <div>
             <div className="text-sm text-gray-500 font-medium">ยอดเฉลี่ย/บิล</div>
             <div className="text-2xl font-black text-gray-900">{formatCurrency(Math.round(stats.avgOrderValue))}</div>
           </div>
         </div>
-      </div>
 
+        <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-sm sm:gap-3 sm:p-4">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-100 text-sky-700 sm:h-11 sm:w-11">
+            <FiClipboard className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-gray-500">คำขอเคลม</div>
+            <div className="text-2xl font-black text-gray-900">{claimCount?.toLocaleString('th-TH') ?? '—'}</div>
+            <div className="text-xs text-gray-600">
+              {claimCount === null ? 'โหลดจำนวนเคลมไม่สำเร็จ' : stats.totalOrders
+                ? `${formatPercent(claimCount, stats.totalOrders)} ของออเดอร์ในช่วงนี้`
+                : 'ไม่มีออเดอร์สำหรับคำนวณ %'}
+            </div>
+            {canOpenReport && <Link className="mt-1 inline-block text-xs font-medium text-blue-700 hover:underline"
+              to={`/sales-reports?tab=claims&from=${dateFrom}&to=${today}`}>ดูรายงานเคลม</Link>}
+          </div>
+        </div>
+      </div>
       {/* Middle section: Status breakdown + Channel sales */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Status Breakdown */}
@@ -534,6 +676,15 @@ export default function Dashboard() {
           </table>
         </div>
       </div>
+      {targetModalOpen && goals && (
+        <SalesTargetModal date={today} goals={goals} onClose={() => setTargetModalOpen(false)}
+          onSaved={(savedGoals) => {
+            targetRequest.current?.abort()
+            setGoals((previous) => ({ ...previous, ...savedGoals }))
+            setTargetModalOpen(false)
+            void refreshGoals()
+          }} />
+      )}
     </div>
   )
 }
