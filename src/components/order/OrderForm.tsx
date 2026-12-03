@@ -23,7 +23,7 @@ import {
 import { mapWyCustomerFields } from '../../lib/wyCustomerMapping'
 import Modal from '../ui/Modal'
 import { CoverPatternPicker } from '../ui/CoverPattern'
-import { COVER_PRODUCT_CODE, writeCoverPattern } from '../../lib/coverPatterns'
+import { COVER_PRODUCT_CODE, readCoverPattern, writeCoverPattern } from '../../lib/coverPatterns'
 import { checkSalesDiscount, discountBlocksCompletion, maySkipSlip, DISCOUNT_STATUS, type DiscountCheck, type DiscountPreview } from '../../lib/salesDiscountApproval'
 import * as XLSX from 'xlsx'
 import * as Papa from 'papaparse'
@@ -7127,6 +7127,8 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
               }
 
               // ตรวจสอบว่ารายการสินค้าที่เลือกแล้ว กรอกข้อมูลครบทุกฟิลด์ที่เปิดใช้งาน (ยกเว้น บรรทัด1-3, หมายเหตุ, ไฟล์แนบ) — สินค้าฟรียังต้องกรอก สีหมึก/ลาย/ฟอนต์/จำนวน
+              const requireCoverPattern = !claimFinancialLocked && !order?.source_marketplace_order_id &&
+                !(order as (Order & { web_import_snapshot?: unknown }) | undefined)?.web_import_snapshot
               const missingFieldItemsComplete: { index: number; productName: string; missingFields: string[] }[] = []
               itemsWithProduct.forEach((item) => {
                 const itemIndex = itemsToValidate.indexOf(item)
@@ -7161,7 +7163,12 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
                 if (!(order?.source_marketplace_order_id && item.no_name_line)) requireWhenEmpty('line_3', 'บรรทัด 3', !item.line_3?.trim())
                 requireWhenEmpty('quantity', 'จำนวน', !item.quantity || item.quantity <= 0)
                 requireWhenEmpty('unit_price', 'ราคา/หน่วย', !claimFinancialLocked && !isCondoSubRow(item) && !(item as { is_free?: boolean }).is_free && (!item.unit_price || item.unit_price <= 0))
-                requireWhenEmpty('notes', 'หมายเหตุ', !item.notes?.trim())
+                if (requireCoverPattern && coverProduct && String(item.product_id) === String(coverProduct.id) &&
+                    isFieldEnabled(itemIndex, 'notes') && !readCoverPattern(item.notes || '').code) {
+                  missing.push('กรุณาเลือกลายปก WC1–WC9 ให้เหลือรหัสเดียวในหมายเหตุ')
+                } else {
+                  requireWhenEmpty('notes', 'หมายเหตุ', !item.notes?.trim())
+                }
                 requireWhenEmpty('attachment', 'ไฟล์แนบ', !item.file_attachment?.trim())
                 if (missing.length > 0) {
                   missingFieldItemsComplete.push({
