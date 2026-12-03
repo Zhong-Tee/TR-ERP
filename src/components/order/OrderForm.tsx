@@ -32,18 +32,8 @@ import { isAdminOrSuperadmin, normalizeRole } from '../../config/accessPolicy'
 import { generateBillNo } from '../../lib/billNo'
 import { findWyProduct } from '../../lib/wyProductMatcher'
 import { calculateChargeableItemsTotal } from '../../lib/orderItemPricing'
-import {
-  findJumboSharpenerGiftProduct,
-  findTubeGiftProduct,
-  getJumboSharpenerEligibleQuantity,
-  getTubeEligibleQuantity,
-  isJumboSharpenerAutoGiftItem,
-  isTubeAutoGiftItem,
-  JUMBO_SHARPENER_GIFT_PRODUCT_CODE,
-  reconcileJumboSharpenerGiftItems,
-  reconcileTubeGiftItems,
-  TUBE_GIFT_PRODUCT_CODE,
-} from '../../lib/orderAutoGifts'
+import { AUTOMATIC_GIFT_NOTE, isAutomaticGiftItem, reconcileAutomaticGifts } from '../../lib/automaticGiftRules'
+import { useAutomaticGiftRules } from '../../lib/automaticGiftSettings'
 import { buildIlikeOr } from '../../lib/searchFilter'
 import { resolveBillFulfillmentMethod } from '../../lib/channelBehavior'
 import { getMissingCustomerShippingFields } from '../../lib/orderCustomerValidation'
@@ -781,24 +771,6 @@ const CHANNELS_SKIP_CUSTOMER_FIELDS = ['OFFICE']
  *  ช่องทางอื่นที่ชำระโดย "โอน" ต้องผูกบัญชี active ก่อน จึงจะเปิดบิลได้ (ไม่งั้นตรวจ EasySlip ไม่ได้) */
 const CHANNELS_NO_BANK_ACCOUNT_REQUIRED = ['SPTR', 'FSPTR', 'TTTR', 'LZTR', 'OFFICE']
 
-/** แมปสีหมึกพลาสติก → ชื่อสินค้าหมึกแฟลชพลาสติกที่แถม (จับคู่ด้วยชื่อ เพราะรหัสสินค้าอาจถูกล้าง/เปลี่ยนใหม่ได้) */
-const PLASTIC_INK_BONUS_MAP: Record<string, { product_name: string }> = {
-  'พลาสติกดำ': { product_name: 'หมึกแฟลชพลาสติก 5 ml. (ดำ)' },
-  'พลาสติกเขียว': { product_name: 'หมึกแฟลชพลาสติก 5 ml. (เขียว)' },
-  'พลาสติกแดง': { product_name: 'หมึกแฟลชพลาสติก 5 ml. (แดง)' },
-  'พลาสติกน้ำเงิน': { product_name: 'หมึกแฟลชพลาสติก 5 ml. (น้ำเงิน)' },
-}
-
-const PLASTIC_INK_BONUS_NAMES = new Set(
-  Object.values(PLASTIC_INK_BONUS_MAP).map((bonus) => bonus.product_name),
-)
-
-function isPlasticInkAutoGiftItem(item: Partial<OrderItem>, products: Product[]): boolean {
-  if (!item.is_free) return false
-  const product = products.find((candidate) => String(candidate.id) === String(item.product_id || ''))
-  return PLASTIC_INK_BONUS_NAMES.has(String(product?.product_name || item.product_name || '').trim())
-}
-
 const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
   { order, onSave, onCancel, onOpenOrder, readOnly = false, viewOnly = false, billEditScope = 'full' },
   ref,
@@ -831,6 +803,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
   const [shippingAreaRules, setShippingAreaRules] = useState<ShippingAreaRule[]>([])
   const [inkTypes, setInkTypes] = useState<{ id: number; ink_name: string }[]>([])
   const [fonts, setFonts] = useState<{ font_code: string; font_name: string }[]>([])
+  const { rules: automaticGiftRules, error: automaticGiftSettingsError } = useAutomaticGiftRules()
   const [items, setItems] = useState<Partial<OrderItem>[]>([])
   const [showTaxInvoice, setShowTaxInvoice] = useState(false)
   const [withholdingRequested, setWithholdingRequested] = useState(false)
@@ -1927,15 +1900,30 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
     if (changed) setItems(nextItems)
   }, [items, defaultFontName, categoryFieldSettings, productFieldOverrides, products, nameLinesOnlyMode]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ซิงก์ของแถมอัตโนมัติให้ตรงกับสินค้าต้นทางเสมอ
+  const syncAutomaticGifts = !order?.source_marketplace_order_id && !order?.source_prebill_document_id
+    && !order?.bill_no?.toUpperCase().startsWith('REQ') && !nameLinesOnlyMode
+
+  function calculateAutomaticGifts(sourceItems: Partial<OrderItem>[]) {
+    return reconcileAutomaticGifts(sourceItems, products, automaticGiftRules || [], formData.channel_code, (product, quantity) => ({
+      product_id: product.id,
+      product_name: product.product_name,
+      product_type: 'ชั้น1',
+      quantity,
+      unit_price: 0,
+      is_free: true,
+      is_detail_row: false,
+      parent_item_id: null,
+      notes: AUTOMATIC_GIFT_NOTE,
+    }))
+  }
+
   useEffect(() => {
-    if (marketplaceCorrectionMode || readOnly || viewOnly || nameLinesOnlyMode || products.length === 0) return
-    const tubeReconciled = reconcileTubeGiftItems(items, products)
-    const nextItems = reconcileJumboSharpenerGiftItems(tubeReconciled, products)
-    if (nextItems === items) return
-    setItems(nextItems)
-    rebuildSearchTerms(nextItems)
-  }, [items, products, readOnly, viewOnly, nameLinesOnlyMode])
+    if (!syncAutomaticGifts || readOnly || viewOnly || !automaticGiftRules || !products.length || !formData.channel_code) return
+    const result = calculateAutomaticGifts(items)
+    if (result.items === items) return
+    setItems(current => current === items ? result.items : current)
+    rebuildSearchTerms(result.items)
+  }, [items, products, readOnly, viewOnly, syncAutomaticGifts, automaticGiftRules, formData.channel_code]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // คำนวณราคารวมจากรายการสินค้า
   function calculateItemsTotal() {
@@ -2426,36 +2414,23 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
       setItems(itemsToSave)
     }
 
-    const tubeQuantity = getTubeEligibleQuantity(itemsToSave, products)
-    if (tubeQuantity > 0 && !findTubeGiftProduct(products)) {
-      setMessageModal({
-        open: true,
-        title: 'ไม่พบสินค้าของแถม TUBE',
-        message: `ไม่สามารถบันทึกบิลได้ เนื่องจากไม่พบรหัสสินค้า ${TUBE_GIFT_PRODUCT_CODE} หรือสินค้าถูกปิดใช้งาน กรุณาตรวจสอบข้อมูลสินค้า`,
-      })
-      return
+    if (syncAutomaticGifts) {
+      if (!automaticGiftRules) {
+        setMessageModal({ open: true, title: 'ตั้งค่าของแถม', message: automaticGiftSettingsError || 'กำลังโหลดการตั้งค่าของแถม กรุณาลองอีกครั้ง' })
+        return
+      }
+      const giftResult = calculateAutomaticGifts(itemsToSave)
+      if (giftResult.missing.length) {
+        setMessageModal({ open: true, title: 'ไม่พบสินค้าของแถมที่เปิดใช้งาน', message: giftResult.missing.join(', ') })
+        return
+      }
+      if (giftResult.items !== itemsToSave) {
+        itemsToSave = giftResult.items
+        setItems(itemsToSave)
+        rebuildSearchTerms(itemsToSave)
+      }
     }
 
-    const jumboSharpenerQuantity = getJumboSharpenerEligibleQuantity(itemsToSave, products)
-    if (jumboSharpenerQuantity > 0 && !findJumboSharpenerGiftProduct(products)) {
-      setMessageModal({
-        open: true,
-        title: 'ไม่พบสินค้าของแถมกบเหลา JUMBO',
-        message: `ไม่สามารถบันทึกบิลได้ เนื่องจากไม่พบรหัสสินค้า ${JUMBO_SHARPENER_GIFT_PRODUCT_CODE} หรือสินค้าถูกปิดใช้งาน กรุณาตรวจสอบข้อมูลสินค้า`,
-      })
-      return
-    }
-
-    const tubeReconciledItems = marketplaceCorrectionMode ? itemsToSave : reconcileTubeGiftItems(itemsToSave, products)
-    const reconciledItems = marketplaceCorrectionMode ? tubeReconciledItems : reconcileJumboSharpenerGiftItems(tubeReconciledItems, products)
-    if (reconciledItems !== itemsToSave) {
-      itemsToSave = reconciledItems
-      setItems(reconciledItems)
-      rebuildSearchTerms(reconciledItems)
-    }
-
-    // ทุกเส้นทางที่บันทึกเป็น "ข้อมูลครบ" ต้องมีรายละเอียดจัดส่งครบ
-    // ยกเว้นช่องทางที่ปิดช่องที่อยู่หรือไม่ใช้ข้อมูลลูกค้าอยู่แล้ว
     if (targetStatus === 'ลงข้อมูลเสร็จสิ้น') {
       const channelCode = formData.channel_code?.trim() || ''
       const requiresCustomerShipping =
@@ -5137,7 +5112,6 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
   function removeItem(index: number) {
     if (marketplaceCorrectionMode) return
     const item = items[index]
-    const allBonusNames = new Set(Object.values(PLASTIC_INK_BONUS_MAP).map(b => b.product_name))
 
     // ---- กรณีสินค้าคอนโด: ลบแถว ชั้น1 พร้อมแถวย่อย ชั้น2-5 ----
     if (isCondoProduct(item.product_name) && item.product_type === 'ชั้น1') {
@@ -5194,25 +5168,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
       }
     }
 
-    // ---- กรณีปกติ (ไม่ใช่คอนโด) ----
-    // ตรวจว่าแถวถัดไปเป็นแถวแถมหมึกพลาสติกหรือไม่
-    const nextItem = items[index + 1]
-    let removeBonus = false
-    if (nextItem && (nextItem as { is_free?: boolean }).is_free) {
-      const nextProduct = products.find(p => p.id === nextItem.product_id)
-      if (nextProduct && allBonusNames.has(nextProduct.product_name)) {
-        removeBonus = true
-      }
-    }
-    // ตรวจว่าแถวที่จะลบเป็นแถวแถมหมึกพลาสติกเองหรือไม่ → ถ้าใช่ ลบแค่แถวเดียว
-    let newItems: Partial<OrderItem>[]
-    if ((item as { is_free?: boolean }).is_free) {
-      newItems = items.filter((_, i) => i !== index)
-    } else if (removeBonus) {
-      newItems = items.filter((_, i) => i !== index && i !== index + 1)
-    } else {
-      newItems = items.filter((_, i) => i !== index)
-    }
+    const newItems = items.filter((_, i) => i !== index)
     setItems(newItems)
     rebuildSearchTerms(newItems)
   }
@@ -5259,7 +5215,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
   }
 
   function isSystemAutoGiftItem(item: Partial<OrderItem>): boolean {
-    return isTubeAutoGiftItem(item, products) || isJumboSharpenerAutoGiftItem(item, products) || isPlasticInkAutoGiftItem(item, products)
+    return isAutomaticGiftItem(item, products)
   }
 
   function getPatternByName(name: string) {
@@ -6123,74 +6079,21 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
                       value={item.ink_color || ''}
                       onChange={(e) => {
                         const selectedInk = e.target.value
-                        if (marketplaceCorrectionMode &&
-                          PLASTIC_INK_BONUS_MAP[item.ink_color || '']?.product_name !== PLASTIC_INK_BONUS_MAP[selectedInk]?.product_name) {
-                          setMessageModal({ open: true, title: 'ไม่สามารถเปลี่ยนรายการของแถม', message: 'หมึกที่เลือกต้องเปลี่ยนรายการสินค้าของแถม แต่บิล Marketplace ที่ลงข้อมูลผิดไม่อนุญาตให้เพิ่ม ลบ หรือเปลี่ยนสินค้า กรุณาประสานผู้ตรวจ' })
-                          return
+                        if (marketplaceCorrectionMode && automaticGiftRules) {
+                          const inkRules = automaticGiftRules.filter(rule => rule.kind === 'ink')
+                          const before = reconcileAutomaticGifts<Partial<OrderItem>>([item], products, inkRules, formData.channel_code, (product, quantity) => ({
+                            product_id: product.id, quantity, is_free: true,
+                          }))
+                          const after = reconcileAutomaticGifts<Partial<OrderItem>>([{ ...item, ink_color: selectedInk }], products, inkRules, formData.channel_code, (product, quantity) => ({
+                            product_id: product.id, quantity, is_free: true,
+                          }))
+                          if (JSON.stringify(before.items.slice(1)) !== JSON.stringify(after.items.slice(1))
+                            || before.missing.join() !== after.missing.join()) {
+                            setMessageModal({ open: true, title: 'ไม่สามารถเปลี่ยนรายการของแถม', message: 'กรุณาประสานผู้ตรวจเพื่อเปลี่ยนสีหมึกที่มีผลต่อรายการของแถม' })
+                            return
+                          }
                         }
                         updateItem(index, 'ink_color', selectedInk)
-                        if (marketplaceCorrectionMode) return
-
-                        // โหมดแก้ไขแบบจำกัดเปลี่ยนเฉพาะข้อมูลผลิต ห้ามเพิ่ม/ลบแถวสินค้าแถม
-                        if (nameLinesOnlyMode) return
-
-                        // รวมชื่อสินค้าหมึกแฟลชพลาสติกทั้งหมด (ใช้หาแถวแถมที่มีอยู่แล้ว)
-                        const allBonusNames = new Set(Object.values(PLASTIC_INK_BONUS_MAP).map(b => b.product_name))
-
-                        // หาแถวแถมหมึกพลาสติกที่มีอยู่แล้วหลังแถวนี้ (แถวถัดไปที่เป็น is_free + ชื่อสินค้าตรง)
-                        const findExistingBonusIndex = (fromIndex: number): number => {
-                          const next = items[fromIndex + 1]
-                          if (!next || !(next as { is_free?: boolean }).is_free) return -1
-                          const nextProduct = products.find(p => p.id === next.product_id)
-                          if (nextProduct && allBonusNames.has(nextProduct.product_name)) return fromIndex + 1
-                          return -1
-                        }
-
-                        const existingBonusIdx = findExistingBonusIndex(index)
-                        const bonusInfo = PLASTIC_INK_BONUS_MAP[selectedInk]
-
-                        if (bonusInfo) {
-                          // เลือกหมึกพลาสติก → ต้องมีแถวแถม
-                          const matchedProduct = products.find(p => p.product_name === bonusInfo.product_name)
-                          if (matchedProduct) {
-                            if (existingBonusIdx >= 0) {
-                              // มีแถวแถมอยู่แล้ว → เปลี่ยนเป็นหมึกสีใหม่
-                              setItems(prev => {
-                                const newItems = [...prev]
-                                newItems[existingBonusIdx] = {
-                                  ...newItems[existingBonusIdx],
-                                  product_id: matchedProduct.id,
-                                  product_name: matchedProduct.product_name,
-                                  is_free: true,
-                                  unit_price: 0,
-                                }
-                                return newItems
-                              })
-                              setProductSearchTerm(prev => ({ ...prev, [existingBonusIdx]: matchedProduct.product_name }))
-                            } else {
-                              // ยังไม่มีแถวแถม → เพิ่มใหม่
-                              setItems(prev => {
-                                const newItems = [...prev]
-                                const bonusItem: Partial<OrderItem> = {
-                                  product_id: matchedProduct.id,
-                                  product_name: matchedProduct.product_name,
-                                  product_type: 'ชั้น1',
-                                  quantity: 1,
-                                  unit_price: 0,
-                                  is_free: true,
-                                }
-                                newItems.splice(index + 1, 0, bonusItem as any)
-                                return newItems
-                              })
-                              setProductSearchTerm(prev => ({ ...prev, [index + 1]: matchedProduct.product_name }))
-                            }
-                          }
-                        } else {
-                          // ไม่ได้เลือกหมึกพลาสติก → ลบแถวแถมถ้ามี
-                          if (existingBonusIdx >= 0) {
-                            setItems(prev => prev.filter((_, i) => i !== existingBonusIdx))
-                          }
-                        }
                       }}
                       disabled={itemCorrectionLocked(index, 'ink_color') || (formDisabled && !limitedProductionFieldsEnabled) || !isFieldEnabled(index, 'ink_color')}
                       className={`w-full px-1.5 py-1 border rounded text-xs ${(itemCorrectionLocked(index, 'ink_color') || (formDisabled && !limitedProductionFieldsEnabled) || !isFieldEnabled(index, 'ink_color')) ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : ''} ${(reviewErrorFieldsByItem?.[index]?.['ink_color'] ?? reviewErrorFields?.ink_color) ? 'ring-2 ring-red-500 border-red-500' : ''}`}
@@ -6520,7 +6423,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
                             }
                           }}
                           onBlur={() => setNotesFocusedIndex(null)}
-                          disabled={formDisabled || !isFieldEnabled(index, 'notes')}
+                          disabled={formDisabled || isSystemAutoGift || !isFieldEnabled(index, 'notes')}
                           placeholder={noName ? 'ไม่รับชื่อ (พิมพ์หมายเหตุเพิ่มได้)' : 'หมายเหตุเพิ่มเติม'}
                           rows={4}
                           className={`w-full min-w-[120px] px-1.5 py-1 border rounded resize-y text-xs ${(formDisabled || !isFieldEnabled(index, 'notes')) ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : ''}`}
@@ -6540,13 +6443,13 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
                             }
                           }}
                           onFocus={() => setNotesFocusedIndex(index)}
-                          disabled={formDisabled || !isFieldEnabled(index, 'notes')}
+                          disabled={formDisabled || isSystemAutoGift || !isFieldEnabled(index, 'notes')}
                           placeholder={noName ? 'ไม่รับชื่อ' : 'หมายเหตุเพิ่มเติม'}
                           className={`w-full px-1.5 py-1 border rounded text-xs min-w-0 ${(formDisabled || !isFieldEnabled(index, 'notes')) ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : ''}`}
                         />
                       )
                     })()}
-                    {canPickCover && (
+                    {canPickCover && !isSystemAutoGift && (
                       <CoverPatternPicker
                         notes={item.notes || ''}
                         onSelect={(code) => updateItem(index, 'notes', writeCoverPattern(item.notes || '', code))}
@@ -7126,11 +7029,12 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
                 }
               }
 
-              // ตรวจสอบว่ารายการสินค้าที่เลือกแล้ว กรอกข้อมูลครบทุกฟิลด์ที่เปิดใช้งาน (ยกเว้น บรรทัด1-3, หมายเหตุ, ไฟล์แนบ) — สินค้าฟรียังต้องกรอก สีหมึก/ลาย/ฟอนต์/จำนวน
+              // ของแถมอัตโนมัติใช้ข้อมูลจากกติกา ส่วนรายการอื่นต้องกรอกข้อมูลผลิตตามที่เปิดใช้
               const requireCoverPattern = !claimFinancialLocked && !order?.source_marketplace_order_id &&
                 !(order as (Order & { web_import_snapshot?: unknown }) | undefined)?.web_import_snapshot
               const missingFieldItemsComplete: { index: number; productName: string; missingFields: string[] }[] = []
               itemsWithProduct.forEach((item) => {
+                if (isSystemAutoGiftItem(item)) return
                 const itemIndex = itemsToValidate.indexOf(item)
                 const missing: string[] = []
                 if (isFieldEnabled(itemIndex, 'ink_color') && !item.ink_color?.trim()) {
@@ -7192,6 +7096,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
 
               // ตรวจสอบว่ารายการสินค้าที่ไม่ได้ติ๊ก "ไม่รับชื่อ" ต้องกรอกบรรทัด 1-3 อย่างน้อย 1 ช่อง (รวมสินค้าฟรี)
               const itemsNoNameNotCheckedComplete = itemsWithProduct.filter((item) => {
+                if (isSystemAutoGiftItem(item)) return false
                 const itemIndex = itemsToValidate.indexOf(item)
                 const noName = !!(item as { no_name_line?: boolean }).no_name_line
                 if (noName) return false

@@ -12,13 +12,8 @@ import type { User } from '../../types'
 import type { MpOrder, MpOrderItem, MpSalesUser } from '../../types/marketplace'
 import { fetchAllSupabasePagesResult } from '../../lib/supabasePagination'
 import { buildMarketplaceOrderSummary } from '../../lib/marketplaceOrderSummary'
-import {
-  findTubeGiftProduct,
-  getMarketplaceTubeEligibleQuantity,
-  isMarketplaceTubeAutoGiftItem,
-  reconcileMarketplaceTubeGiftItems,
-  TUBE_GIFT_PRODUCT_CODE,
-} from '../../lib/orderAutoGifts'
+import { AUTOMATIC_GIFT_NOTE, isAutomaticGiftItem, reconcileAutomaticGifts, type GiftProduct } from '../../lib/automaticGiftRules'
+import { useAutomaticGiftRules } from '../../lib/automaticGiftSettings'
 
 interface ProductOption {
   id: string
@@ -32,16 +27,6 @@ interface FontOption { font_code: string; font_name: string }
 interface PatternOption { id: string; pattern_name: string; product_categories: string[] | null }
 
 const LAYERS = ['ชั้น1', 'ชั้น2', 'ชั้น3', 'ชั้น4', 'ชั้น5']
-
-/** สีหมึกพลาสติก → สินค้าหมึกแฟลชที่ต้องเพิ่มเป็นของแถม */
-const PLASTIC_INK_BONUS_MAP: Record<string, string> = {
-  'พลาสติกดำ': 'หมึกแฟลชพลาสติก 5 ml. (ดำ)',
-  'พลาสติกเขียว': 'หมึกแฟลชพลาสติก 5 ml. (เขียว)',
-  'พลาสติกแดง': 'หมึกแฟลชพลาสติก 5 ml. (แดง)',
-  'พลาสติกน้ำเงิน': 'หมึกแฟลชพลาสติก 5 ml. (น้ำเงิน)',
-}
-
-const PLASTIC_INK_BONUS_NAMES = new Set(Object.values(PLASTIC_INK_BONUS_MAP))
 
 /**
  * งานที่เปิดบิลแล้ว: อ่านรายการจากบิลจริง (or_order_items) แทนร่างใน mp_order_items
@@ -113,13 +98,13 @@ export default function MarketplaceOrderModal({
     return m
   }, [products])
 
-  function createMarketplaceTubeGift(product: ProductOption, quantity: number): MpOrderItem {
+  function createAutomaticGift(product: GiftProduct, quantity: number, existing?: MpOrderItem): MpOrderItem {
     return {
-      id: crypto.randomUUID(),
+      id: existing?.id || crypto.randomUUID(),
       mp_order_id: mpOrder.id,
-      line_index: items.length,
+      line_index: existing?.line_index ?? items.length,
       product_name_raw: product.product_name,
-      sku_ref: product.product_code,
+      sku_ref: product.product_code || null,
       variation: null,
       qty: quantity,
       unit_price: 0,
@@ -136,38 +121,38 @@ export default function MarketplaceOrderModal({
       line_3: null,
       no_name_line: false,
       is_free: true,
-      notes: 'สินค้าแถมอัตโนมัติจาก TUBE',
-      created_at: new Date().toISOString(),
+      notes: AUTOMATIC_GIFT_NOTE,
+      created_at: existing?.created_at || new Date().toISOString(),
     }
   }
 
-  function synchronizeMarketplaceTubeGifts(sourceItems: MpOrderItem[]): MpOrderItem[] {
-    return reconcileMarketplaceTubeGiftItems(
-      sourceItems,
-      products,
-      (product, quantity) => createMarketplaceTubeGift(product as ProductOption, quantity),
-    )
+  const { rules: automaticGiftRules, error: automaticGiftSettingsError } = useAutomaticGiftRules()
+
+  function calculateAutomaticGifts(sourceItems: MpOrderItem[]) {
+    const normalizedItems = sourceItems.map((item) => normalizeMarketplaceItem(item, (key) => fieldEnabled(item, key)))
+    const input = normalizedItems.some((item, index) => item !== sourceItems[index]) ? normalizedItems : sourceItems
+    return reconcileAutomaticGifts(input, products, automaticGiftRules || [], mpOrder.channel_code, createAutomaticGift)
   }
 
-  function prepareMarketplaceTubeGifts(sourceItems: MpOrderItem[]): MpOrderItem[] | null {
-    const tubeQuantity = getMarketplaceTubeEligibleQuantity(sourceItems, products)
-    if (tubeQuantity > 0 && !findTubeGiftProduct(products)) {
-      showMessage({
-        title: 'ไม่พบสินค้าของแถม TUBE',
-        message: `ไม่สามารถบันทึกได้ เนื่องจากไม่พบรหัสสินค้า ${TUBE_GIFT_PRODUCT_CODE} หรือสินค้าถูกปิดใช้งาน กรุณาตรวจสอบข้อมูลสินค้า`,
-      })
+  function prepareAutomaticGifts(sourceItems: MpOrderItem[]): MpOrderItem[] | null {
+    if (!automaticGiftRules) {
+      showMessage({ title: 'ตั้งค่าของแถม', message: automaticGiftSettingsError || 'กำลังโหลดการตั้งค่าของแถม กรุณาลองอีกครั้ง' })
       return null
     }
-    const nextItems = synchronizeMarketplaceTubeGifts(sourceItems)
-    if (nextItems !== sourceItems) setItems(nextItems)
-    return nextItems
+    const result = calculateAutomaticGifts(sourceItems)
+    if (result.missing.length) {
+      showMessage({ title: 'ไม่พบสินค้าของแถมที่เปิดใช้งาน', message: result.missing.join(', ') })
+      return null
+    }
+    if (result.items !== sourceItems) setItems(result.items)
+    return result.items
   }
 
   useEffect(() => {
-    if (readOnly || products.length === 0) return
-    const nextItems = synchronizeMarketplaceTubeGifts(items)
-    if (nextItems !== items) setItems(nextItems)
-  }, [items, products, readOnly]) // eslint-disable-line react-hooks/exhaustive-deps
+    if (readOnly || loading || !automaticGiftRules || !products.length) return
+    const result = calculateAutomaticGifts(items)
+    if (result.items !== items) setItems(current => current === items ? result.items : current)
+  }, [items, products, readOnly, loading, automaticGiftRules, mpOrder.channel_code, fieldRules]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     let cancelled = false
@@ -249,88 +234,6 @@ export default function MarketplaceOrderModal({
    * ใช้พฤติกรรมเดียวกับเมนูออเดอร์: เมื่อเลือกหมึกพลาสติก ให้เพิ่ม/เปลี่ยน
    * สินค้าหมึกแฟลชเป็นแถวของแถมถัดจากสินค้าหลัก และลบออกเมื่อเปลี่ยนเป็นสีชนิดอื่น
    */
-  function handleInkColorChange(itemId: string, selectedInk: string) {
-    const bonusProductName = PLASTIC_INK_BONUS_MAP[selectedInk]
-    const bonusProduct = bonusProductName
-      ? products.find((p) => p.product_name === bonusProductName)
-      : undefined
-
-    setItems((prev) => {
-      const itemIndex = prev.findIndex((it) => it.id === itemId)
-      if (itemIndex < 0) return prev
-
-      const next = [...prev]
-      next[itemIndex] = { ...next[itemIndex], ink_color: selectedInk }
-
-      const possibleBonus = next[itemIndex + 1]
-      const possibleBonusName = possibleBonus?.product_id
-        ? productById.get(possibleBonus.product_id)?.product_name
-        : possibleBonus?.product_name_raw
-      const hasAdjacentBonus = !!(
-        possibleBonus?.is_free &&
-        possibleBonusName &&
-        PLASTIC_INK_BONUS_NAMES.has(possibleBonusName)
-      )
-
-      if (!bonusProduct) {
-        if (hasAdjacentBonus) {
-          next.splice(itemIndex + 1, 1)
-          setProductSearch((search) => {
-            const updated = { ...search }
-            delete updated[possibleBonus.id]
-            return updated
-          })
-        }
-        return next
-      }
-
-      if (hasAdjacentBonus) {
-        next[itemIndex + 1] = {
-          ...possibleBonus,
-          product_id: bonusProduct.id,
-          product_name_raw: bonusProduct.product_name,
-          qty: 1,
-          unit_price: 0,
-          line_total: 0,
-          is_free: true,
-          notes: 'สินค้าแถม',
-        }
-        setProductSearch((search) => ({ ...search, [possibleBonus.id]: bonusProduct.product_name }))
-        return next
-      }
-
-      const bonusId = crypto.randomUUID()
-      const bonusItem: MpOrderItem = {
-        id: bonusId,
-        mp_order_id: mpOrder.id,
-        line_index: itemIndex + 1,
-        product_name_raw: bonusProduct.product_name,
-        sku_ref: bonusProduct.product_code || null,
-        variation: null,
-        qty: 1,
-        unit_price: 0,
-        line_total: 0,
-        raw_snapshot: null,
-        product_id: bonusProduct.id,
-        product_type: 'ชั้น1',
-        ink_color: null,
-        cartoon_pattern: null,
-        line_pattern: null,
-        font: null,
-        line_1: null,
-        line_2: null,
-        line_3: null,
-        no_name_line: false,
-        is_free: true,
-        notes: 'สินค้าแถม',
-        created_at: new Date().toISOString(),
-      }
-      next.splice(itemIndex + 1, 0, bonusItem)
-      setProductSearch((search) => ({ ...search, [bonusId]: bonusProduct.product_name }))
-      return next
-    })
-  }
-
   // แจกจำนวน total ออกเป็น n รายการให้เท่ากันมากที่สุด (เศษกระจายให้รายการแรก ๆ)
   function distributeQty(total: number, n: number): number[] {
     const t = Math.max(0, Math.floor(total))
@@ -553,7 +456,7 @@ export default function MarketplaceOrderModal({
 
   async function handleSaveDraft() {
     setSaving(true)
-    const synchronizedItems = prepareMarketplaceTubeGifts(items)
+    const synchronizedItems = prepareAutomaticGifts(items)
     if (!synchronizedItems) {
       setSaving(false)
       return
@@ -579,7 +482,7 @@ export default function MarketplaceOrderModal({
   async function handleFollowUp() {
     setSaving(true)
     try {
-      const synchronizedItems = prepareMarketplaceTubeGifts(items)
+      const synchronizedItems = prepareAutomaticGifts(items)
       if (!synchronizedItems) return
       const ok = await saveDrafts(synchronizedItems)
       if (!ok) return
@@ -638,6 +541,7 @@ export default function MarketplaceOrderModal({
         problems.push(`${label}: ไม่พบสินค้าที่ตรงกับ SKU กรุณาแจ้งแก้ไข SKU ต้นทาง`)
         return
       }
+      if (isAutomaticGiftItem(it, products)) return
       const missing: string[] = []
       if (fieldEnabled(it, 'ink_color') && !it.ink_color?.trim()) missing.push('สีหมึก')
       if (fieldEnabled(it, 'cartoon_pattern') && !it.cartoon_pattern?.trim()) missing.push('ลาย (ไม่ต้องการลายใส่ 0)')
@@ -679,7 +583,7 @@ export default function MarketplaceOrderModal({
       return
     }
 
-    const synchronizedItems = prepareMarketplaceTubeGifts(items.map((it) => normalizeMarketplaceItem(it, (key) => fieldEnabled(it, key))))
+    const synchronizedItems = prepareAutomaticGifts(items)
     if (!synchronizedItems) return
 
     const problem = validateForBilling(synchronizedItems)
@@ -1017,15 +921,15 @@ export default function MarketplaceOrderModal({
                   </thead>
                   <tbody>
                     {items.map((it, idx) => {
-                      const isTubeAutoGift = isMarketplaceTubeAutoGiftItem(it, products)
-                      const dis = (key: string) => readOnly || isTubeAutoGift || !fieldEnabled(it, key)
+                      const isAutoGift = isAutomaticGiftItem(it, products)
+                      const dis = (key: string) => readOnly || isAutoGift || !fieldEnabled(it, key)
                       const cls = (disabled: boolean, extra = '') =>
                         `w-full px-1.5 py-1 border rounded text-xs min-w-0 ${
                           disabled ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : ''
                         } ${extra}`
                       return (
                         <Fragment key={it.id}>
-                        <tr className={`align-middle ${isTubeAutoGift ? 'bg-green-50' : ''}`}>
+                        <tr className={`align-middle ${isAutoGift ? 'bg-green-50' : ''}`}>
                           <td className="border p-1.5 text-center text-gray-500">{idx + 1}</td>
                           <td className="border p-1.5">
                             <input
@@ -1035,15 +939,15 @@ export default function MarketplaceOrderModal({
                               title="สินค้าอ้างอิงจาก SKU หากไม่ถูกต้อง กรุณาแจ้งแก้ไข SKU ต้นทาง"
                               className={cls(true, it.product_id ? '' : 'border-red-300 bg-red-50/40')}
                             />
-                            {isTubeAutoGift && (
-                              <div className="mt-0.5 text-[10px] font-medium text-green-700">ของแถมอัตโนมัติ 1:1 จาก TUBE</div>
+                            {isAutoGift && (
+                              <div className="mt-0.5 text-[10px] font-medium text-green-700">ของแถมอัตโนมัติ</div>
                             )}
                           </td>
                           <td className="border p-1.5">
                             <select
                               value={it.ink_color || ''}
                               disabled={dis('ink_color')}
-                              onChange={(e) => handleInkColorChange(it.id, e.target.value)}
+                              onChange={(e) => updateItem(it.id, { ink_color: e.target.value })}
                               className={cls(dis('ink_color'))}
                             >
                               <option value="">เลือกสี</option>
@@ -1156,7 +1060,7 @@ export default function MarketplaceOrderModal({
                           </td>
                         </tr>
                         {/* ปุ่มแยก/รวม — คลุมสองคอลัมน์ จำนวน + ราคา/หน่วย */}
-                        {!readOnly && !isTubeAutoGift && ((Number(it.qty) > 1 && splitFor !== it.id) || isSplitMember(it)) && (
+                        {!readOnly && !isAutoGift && ((Number(it.qty) > 1 && splitFor !== it.id) || isSplitMember(it)) && (
                           <tr>
                             <td colSpan={10} className="border p-0" />
                             <td colSpan={2} className="border px-1 py-1 text-center">

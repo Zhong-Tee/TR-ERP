@@ -10,16 +10,8 @@ import { supabase } from '../../lib/supabase'
 import { isSelfPickupChannel } from '../../lib/channelBehavior'
 import { evaluatePromotions, promotionApplicationLimit, promotionMatchesChannel, totalPromotionDiscount, type PromotionDefinition } from '../../lib/promotionRules'
 import { calculateShippingCharge, findShippingAreaRule, SHIPPING_AREA_TYPE_LABELS, type ShippingAreaRule } from '../../lib/shippingAreaRules'
-import {
-  findJumboSharpenerGiftProduct,
-  findTubeGiftProduct,
-  getJumboSharpenerEligibleQuantity,
-  getTubeEligibleQuantity,
-  JUMBO_SHARPENER_GIFT_PRODUCT_CODE,
-  reconcileJumboSharpenerGiftItems,
-  reconcileTubeGiftItems,
-  TUBE_GIFT_PRODUCT_CODE,
-} from '../../lib/orderAutoGifts'
+import { AUTOMATIC_GIFT_NOTE, isAutomaticGiftItem, reconcileAutomaticGifts } from '../../lib/automaticGiftRules'
+import { useAutomaticGiftRules } from '../../lib/automaticGiftSettings'
 import { parseAddressText, type SubDistrictOption } from '../../lib/thaiAddress'
 import type { CartoonPattern, Product } from '../../types'
 import type { PreBillChannelSetting, PreBillDocument, PreBillDocumentType, PreBillItem } from '../../types/prebill'
@@ -58,99 +50,7 @@ const addDays = (days: number) => {
 }
 const money = (value: unknown) => Number(value || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const MANUAL_PRICE_CHANNELS = new Set(['SPTR', 'FSPTR', 'TTTR', 'LZTR', 'WY'])
-const PLASTIC_INK_BONUS_MAP: Record<string, string> = {
-  'พลาสติกดำ': 'หมึกแฟลชพลาสติก 5 ml. (ดำ)',
-  'พลาสติกเขียว': 'หมึกแฟลชพลาสติก 5 ml. (เขียว)',
-  'พลาสติกแดง': 'หมึกแฟลชพลาสติก 5 ml. (แดง)',
-  'พลาสติกน้ำเงิน': 'หมึกแฟลชพลาสติก 5 ml. (น้ำเงิน)',
-}
-const PLASTIC_INK_BONUS_NAMES = new Set(Object.values(PLASTIC_INK_BONUS_MAP))
 const NATURAL_NAME_COLLATOR = new Intl.Collator(['th', 'en'], { numeric: true, sensitivity: 'base' })
-
-function reconcilePlasticInkGiftItems(items: PreBillItem[], products: Product[], stockMap: Record<string, number>): PreBillItem[] {
-  let changed = false
-  const next = items.slice()
-  const claimedGiftIds = new Set<string>()
-  const activeSourceIds = new Set<string>()
-  const sourceIndexes = next.reduce<number[]>((indexes, item, index) => {
-    if (!item.is_free && PLASTIC_INK_BONUS_MAP[String(item.ink_color || '')]) indexes.push(index)
-    return indexes
-  }, [])
-
-  sourceIndexes.forEach(sourceIndex => {
-    let source = next[sourceIndex]
-    const sourceId = source.id || crypto.randomUUID()
-    if (!source.id) {
-      source = { ...source, id: sourceId }
-      next[sourceIndex] = source
-      changed = true
-    }
-    activeSourceIds.add(sourceId)
-
-    const bonusName = PLASTIC_INK_BONUS_MAP[String(source.ink_color || '')]
-    const bonusProduct = products.find(product => product.product_name.trim() === bonusName)
-    if (!bonusProduct) return
-
-    let giftIndex = next.findIndex(item => item.is_free && String(item.field_snapshot?.auto_gift_source_item_id || '') === sourceId)
-    if (giftIndex < 0) {
-      giftIndex = next.findIndex(item => item.is_free && item.product_name.trim() === bonusName && (!item.id || !claimedGiftIds.has(item.id)))
-    }
-
-    const desiredQuantity = Math.max(1, Number(source.quantity || 1))
-    if (giftIndex < 0) {
-      const giftId = crypto.randomUUID()
-      next.push({
-        ...blankItem(next.length),
-        id: giftId,
-        product_id: bonusProduct.id,
-        product_code: bonusProduct.product_code,
-        product_name: bonusProduct.product_name,
-        quantity: desiredQuantity,
-        unit_price: 0,
-        is_free: true,
-        oh_snapshot: Number(stockMap[bonusProduct.id] || 0),
-        field_snapshot: { auto_gift_type: 'plastic_ink', auto_gift_source_item_id: sourceId },
-      })
-      claimedGiftIds.add(giftId)
-      changed = true
-      return
-    }
-
-    const gift = next[giftIndex]
-    const giftId = gift.id || crypto.randomUUID()
-    claimedGiftIds.add(giftId)
-    const isCorrect = gift.id === giftId && gift.product_id === bonusProduct.id && gift.product_code === bonusProduct.product_code &&
-      gift.product_name === bonusProduct.product_name && Number(gift.quantity) === desiredQuantity && Number(gift.unit_price) === 0 &&
-      gift.is_free === true && gift.is_detail_row !== true && gift.parent_item_id == null &&
-      String(gift.field_snapshot?.auto_gift_source_item_id || '') === sourceId
-    if (!isCorrect) {
-      next[giftIndex] = {
-        ...gift,
-        id: giftId,
-        product_id: bonusProduct.id,
-        product_code: bonusProduct.product_code,
-        product_name: bonusProduct.product_name,
-        quantity: desiredQuantity,
-        unit_price: 0,
-        is_free: true,
-        is_detail_row: false,
-        parent_item_id: null,
-        oh_snapshot: Number(stockMap[bonusProduct.id] || 0),
-        field_snapshot: { ...gift.field_snapshot, auto_gift_type: 'plastic_ink', auto_gift_source_item_id: sourceId },
-      }
-      changed = true
-    }
-  })
-
-  const reconciled = next.filter(item => {
-    if (!item.is_free || !PLASTIC_INK_BONUS_NAMES.has(item.product_name.trim())) return true
-    const sourceId = String(item.field_snapshot?.auto_gift_source_item_id || '')
-    const keep = Boolean(item.id && claimedGiftIds.has(item.id) && sourceId && activeSourceIds.has(sourceId))
-    if (!keep) changed = true
-    return keep
-  })
-  return changed ? reconciled : items
-}
 
 type LookupInputProps = {
   value: string
@@ -215,6 +115,7 @@ export default function PreBillForm({ documentType, document, sourceDocument, on
   const [saving, setSaving] = useState(false)
   const [channels, setChannels] = useState<Channel[]>([])
   const [products, setProducts] = useState<Product[]>([])
+  const { rules: automaticGiftRules, error: automaticGiftSettingsError } = useAutomaticGiftRules()
   const [stockMap, setStockMap] = useState<Record<string, number>>({})
   const [priceMap, setPriceMap] = useState<Record<string, number>>({})
   const [settings, setSettings] = useState<PreBillChannelSetting[]>([])
@@ -480,31 +381,32 @@ export default function PreBillForm({ documentType, document, sourceDocument, on
     setPromotionApplicationCounts(current => Object.fromEntries(Object.entries(current).filter(([id]) => allowed.has(id))))
   }, [form.channel_code, promotions])
 
+  const automaticGifts = useMemo(() => {
+    if (locked || expired || !automaticGiftRules || !products.length || !form.channel_code) return { items, missing: [] }
+    const result = reconcileAutomaticGifts(items, products, automaticGiftRules, form.channel_code, (product, quantity, existing) => ({
+      ...blankItem(), ...existing,
+      product_id: product.id,
+      product_code: product.product_code || null,
+      product_name: product.product_name,
+      quantity,
+      unit_price: 0,
+      is_free: true,
+      is_detail_row: false,
+      parent_item_id: null,
+      oh_snapshot: Number(stockMap[product.id] || 0),
+      notes: AUTOMATIC_GIFT_NOTE,
+    }))
+    if (result.items === items) return result
+    return { ...result, items: result.items.map((item, index) => ({ ...item, sort_order: index })) }
+  }, [items, products, stockMap, automaticGiftRules, form.channel_code, locked, expired])
+
   useEffect(() => {
-    if (products.length === 0) return
-    // Keep automatic gifts at the bottom so condo/detail rows always stay together.
-    setItems(current => {
-      const plasticReconciled = reconcilePlasticInkGiftItems(current, products, stockMap)
-      const tubeReconciled = reconcileTubeGiftItems(plasticReconciled, products)
-      const reconciled = reconcileJumboSharpenerGiftItems(tubeReconciled, products)
-      const firstFreeIndex = reconciled.findIndex(item => item.is_free)
-      const needsGiftReorder = firstFreeIndex >= 0 && reconciled.slice(firstFreeIndex + 1).some(item => !item.is_free)
-      const ordered = needsGiftReorder
-        ? [...reconciled.filter(item => !item.is_free), ...reconciled.filter(item => item.is_free)]
-        : reconciled
-      if (ordered === current) return current
-      return ordered.map((item, index) => ({ ...blankItem(index), ...item, sort_order: index }))
-    })
-  }, [items, products, stockMap])
+    if (automaticGifts.items !== items) setItems(current => current === items ? automaticGifts.items : current)
+  }, [automaticGifts, items])
 
   const selectableProducts = useMemo(() => products.filter(p => !p.product_category || activeCategories[p.product_category] !== false), [products, activeCategories])
   const subtotal = useMemo(() => items.reduce((sum, item) => sum + (item.is_free || item.is_detail_row ? 0 : Number(item.quantity || 0) * Number(item.unit_price || 0)), 0), [items])
   const promotionItems = useMemo(() => items.filter(item => !item.is_detail_row), [items])
-  const tubeGiftMissing = useMemo(() => getTubeEligibleQuantity(items, products) > 0 && !findTubeGiftProduct(products), [items, products])
-  const jumboSharpenerGiftMissing = useMemo(() => getJumboSharpenerEligibleQuantity(items, products) > 0 && !findJumboSharpenerGiftProduct(products), [items, products])
-  const missingPlasticGiftNames = useMemo(() => Array.from(new Set(items
-    .map(item => PLASTIC_INK_BONUS_MAP[String(item.ink_color || '')])
-    .filter((name): name is string => Boolean(name) && !products.some(product => product.product_name.trim() === name)))), [items, products])
   const promotionsForSelection = useMemo(() => promotions
     .filter(promotion => promotionMatchesChannel(promotion, form.channel_code))
     .sort((left, right) => Number(selectedPromotionIds.includes(right.id)) - Number(selectedPromotionIds.includes(left.id))), [promotions, selectedPromotionIds, form.channel_code])
@@ -662,9 +564,6 @@ export default function PreBillForm({ documentType, document, sourceDocument, on
         if (rowIndex === index || (parentId && (row.id === parentId || row.parent_item_id === parentId))) removeIndexes.add(rowIndex)
         if (parentId && String(row.field_snapshot?.auto_gift_source_item_id || '') === String(parentId)) removeIndexes.add(rowIndex)
       })
-      const lastRemoved = Math.max(...removeIndexes)
-      const following = current[lastRemoved + 1]
-      if (following?.is_free && PLASTIC_INK_BONUS_NAMES.has(following.product_name.trim())) removeIndexes.add(lastRemoved + 1)
       return current.filter((_, itemIndex) => !removeIndexes.has(itemIndex)).map((item, itemIndex) => ({ ...item, sort_order: itemIndex }))
     })
   }
@@ -821,6 +720,9 @@ export default function PreBillForm({ documentType, document, sourceDocument, on
       if (!/^\d{5}$/.test(taxInvoice.branch || '00000')) return 'กรุณากรอกเลขสาขา 5 หลัก'
     }
     if (!form.channel_code) return 'กรุณาเลือกช่องทาง'
+    if (!automaticGiftRules) return automaticGiftSettingsError || 'กำลังโหลดการตั้งค่าของแถม กรุณาลองอีกครั้ง'
+    if (automaticGifts.missing.length) return `ไม่พบสินค้าของแถมที่เปิดใช้งาน: ${automaticGifts.missing.join(', ')}`
+    if (automaticGifts.items !== items) return 'ระบบกำลังปรับรายการของแถม กรุณาลองอีกครั้ง'
     if (!form.customer_name.trim()) return 'กรุณากรอกชื่อลูกค้า'
     if (!deliveryTerm) return 'กรุณาระบุระยะเวลาจัดส่ง'
     if (!form.valid_until) return 'กรุณาระบุวันที่ยืนราคา'
@@ -829,6 +731,7 @@ export default function PreBillForm({ documentType, document, sourceDocument, on
       ? ['ink_color','product_type','cartoon_pattern','font','line_1','line_2','line_3','notes']
       : ['notes']
     for (let i = 0; i < items.length; i++) {
+      if (isAutomaticGiftItem(items[i], products)) continue
       for (const key of requiredItemFields) {
         if (items[i].no_name_line && ['line_1','line_2','line_3'].includes(key)) continue
         if (fieldState(i, key) === 'required' && !String((items[i] as any)[key] || '').trim()) return `รายการ ${i + 1}: กรุณากรอก ${key}`
@@ -1069,9 +972,9 @@ export default function PreBillForm({ documentType, document, sourceDocument, on
             <thead><tr className="bg-slate-100"><th className="w-10 border p-1 text-center text-[10px]">ฟรี</th><th className="w-10 border p-1 text-center text-[10px]">#</th><th className={`${documentType === 'production_confirmation' ? 'min-w-[240px]' : 'min-w-[360px]'} border p-1.5`}>ชื่อสินค้า</th><th className="w-14 border p-1 text-center text-[10px]">OH</th>{documentType === 'production_confirmation' && <><th className="w-32 border p-1.5">สีหมึก</th><th className="w-16 border p-1.5">ชั้น</th><th className="w-28 border p-1.5">ลาย</th><th className="w-24 border p-1.5">ฟอนต์</th><th className="w-14 border p-1 text-center text-[10px] whitespace-nowrap">ไม่รับชื่อ</th><th className="min-w-[150px] border p-1.5">บรรทัด 1</th><th className="min-w-[150px] border p-1.5">บรรทัด 2</th><th className="min-w-[150px] border p-1.5">บรรทัด 3</th></>}<th className="w-20 border p-1.5">จำนวน</th><th className="w-24 border p-1 text-[10px] whitespace-nowrap">ราคา/หน่วย</th><th className="min-w-[150px] border p-1.5">หมายเหตุ</th>{documentType === 'production_confirmation' && <th className="min-w-[140px] border p-1.5">ไฟล์แนบ</th>}<th className="w-10 border p-1.5" /></tr></thead>
             <tbody>{items.map((item, index) => (
               <tr key={item.id || index} className={`align-middle ${itemGroupRowClass(index)} ${item.is_free ? 'bg-green-50' : ''}`}>
-                {(!mobile || item.product_id) && <td data-label="ฟรี" className="border p-1 text-center">{item.is_detail_row ? <span className="text-slate-400">-</span> : <input type="checkbox" checked={item.is_free} onChange={e => updateItem(index, { is_free: e.target.checked, unit_price: e.target.checked ? 0 : item.unit_price })} className="h-4 w-4 align-middle" />}</td>}
+                {(!mobile || item.product_id) && <td data-label="ฟรี" className="border p-1 text-center">{item.is_detail_row ? <span className="text-slate-400">-</span> : <input type="checkbox" checked={item.is_free} disabled={isAutomaticGiftItem(item, products)} onChange={e => updateItem(index, { is_free: e.target.checked, unit_price: e.target.checked ? 0 : item.unit_price })} className="h-4 w-4 align-middle" />}</td>}
                 <td data-label="รายการ" className="border p-1 text-center text-xs font-semibold text-slate-600">{itemDisplayNumber(index)}</td>
-                <td data-label="สินค้า" className="border p-1.5"><div className="relative w-full"><input ref={element => { productInputRefs.current[index] = element }} value={item.product_name} disabled={item.is_detail_row} placeholder="ค้นหาหรือเลือกสินค้า..." onFocus={event => { if (!item.is_detail_row) openProductDropdown(index, event.currentTarget, true) }} onChange={event => { selectProduct(index, event.target.value); setProductSearchTerms(current => ({ ...current, [index]: event.target.value })); openProductDropdown(index, event.currentTarget) }} onBlur={() => window.setTimeout(() => { setOpenProductIndex(current => current === index ? null : current); setProductDropdownPosition(null) }, 150)} className="w-full rounded border px-1.5 py-1 pr-7 text-xs disabled:bg-slate-100" autoComplete="off" />{!item.is_detail_row && <button type="button" tabIndex={-1} onMouseDown={event => event.preventDefault()} onClick={() => { const input = productInputRefs.current[index]; if (!input) return; if (openProductIndex === index) { setOpenProductIndex(null); setProductDropdownPosition(null) } else openProductDropdown(index, input, true) }} className="absolute right-0 top-0 h-7 w-7 text-slate-500">▾</button>}</div></td>
+                <td data-label="สินค้า" className="border p-1.5"><div className="relative w-full"><input ref={element => { productInputRefs.current[index] = element }} value={item.product_name} disabled={item.is_detail_row || isAutomaticGiftItem(item, products)} placeholder="ค้นหาหรือเลือกสินค้า..." onFocus={event => { if (!item.is_detail_row) openProductDropdown(index, event.currentTarget, true) }} onChange={event => { selectProduct(index, event.target.value); setProductSearchTerms(current => ({ ...current, [index]: event.target.value })); openProductDropdown(index, event.currentTarget) }} onBlur={() => window.setTimeout(() => { setOpenProductIndex(current => current === index ? null : current); setProductDropdownPosition(null) }, 150)} className="w-full rounded border px-1.5 py-1 pr-7 text-xs disabled:bg-slate-100" autoComplete="off" />{!item.is_detail_row && !isAutomaticGiftItem(item, products) && <button type="button" tabIndex={-1} onMouseDown={event => event.preventDefault()} onClick={() => { const input = productInputRefs.current[index]; if (!input) return; if (openProductIndex === index) { setOpenProductIndex(null); setProductDropdownPosition(null) } else openProductDropdown(index, input, true) }} className="absolute right-0 top-0 h-7 w-7 text-slate-500">▾</button>}</div></td>
                 {(!mobile || item.product_id) && <>
                 <td data-label="OH" className="border p-1 text-center align-middle text-xs font-semibold">{item.product_id ? Number(stockMap[String(item.product_id)] ?? item.oh_snapshot).toLocaleString() : <span className="text-slate-400">-</span>}</td>
                 {documentType === 'production_confirmation' && <>
@@ -1082,18 +985,18 @@ export default function PreBillForm({ documentType, document, sourceDocument, on
                   {(!mobile || ['line_1', 'line_2', 'line_3'].some(key => fieldState(index, key))) && <td data-label={mobile ? "ไม่รับชื่อ" : "ไม่มีบั้งชื่อ"} className="prebill-no-name border p-1 text-center"><label className={mobile ? "flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600" : "inline-flex"}>{mobile && <span>ไม่รับชื่อ</span>}<input aria-label="ไม่รับชื่อ" type="checkbox" checked={item.no_name_line} onChange={e => updateItem(index, { no_name_line: e.target.checked })} className="h-4 w-4 align-middle" /></label></td>}
                   {(['line_1','line_2','line_3'] as const).map((key, lineIndex) => (!mobile || (fieldState(index, key) && !item.no_name_line)) ? <td data-label={`บรรทัด ${lineIndex + 1}`} key={key} className="prebill-text-line border p-1.5">{fieldState(index,key) ? <input value={item[key] || ''} disabled={item.no_name_line} placeholder={`บรรทัด ${lineIndex + 1}`} onChange={e => updateItem(index, { [key]: e.target.value })} className="w-full rounded border px-1.5 py-1 text-xs disabled:bg-slate-100" /> : '-'}</td> : null)}
                 </>}
-                <td data-label="จำนวน" className="border p-1.5"><input type="number" min="1" value={item.quantity} disabled={item.is_detail_row} onChange={e => updateItem(index, { quantity: Math.max(1, Number(e.target.value)) })} className="w-full rounded border px-1.5 py-1 text-xs disabled:bg-slate-100" /></td>
+                <td data-label="จำนวน" className="border p-1.5"><input type="number" min="1" value={item.quantity} disabled={item.is_detail_row || isAutomaticGiftItem(item, products)} onChange={e => updateItem(index, { quantity: Math.max(1, Number(e.target.value)) })} className="w-full rounded border px-1.5 py-1 text-xs disabled:bg-slate-100" /></td>
                 <td data-label="ราคา/หน่วย" className="border p-1.5"><input type="number" min="0" value={item.unit_price} placeholder="0.00" disabled={item.is_detail_row || item.is_free || (!MANUAL_PRICE_CHANNELS.has(form.channel_code) && !!item.product_id)} onChange={e => updateItem(index, { unit_price: Number(e.target.value) })} className="w-full rounded border px-1.5 py-1 text-xs disabled:bg-slate-100 disabled:text-slate-500" /></td>
-                {(!mobile || fieldState(index,'notes')) && <td data-label="หมายเหตุ" className="border p-1.5">{fieldState(index,'notes') ? <input value={item.notes || ''} placeholder="หมายเหตุเพิ่มเติม" onChange={e => updateItem(index, { notes: e.target.value })} className="w-full rounded border px-1.5 py-1 text-xs" /> : '-'}</td>}
+                {(!mobile || fieldState(index,'notes')) && <td data-label="หมายเหตุ" className="border p-1.5">{fieldState(index,'notes') ? <input value={item.notes || ''} disabled={isAutomaticGiftItem(item, products)} placeholder="หมายเหตุเพิ่มเติม" onChange={e => updateItem(index, { notes: e.target.value })} className="w-full rounded border px-1.5 py-1 text-xs" /> : '-'}</td>}
                 {documentType === 'production_confirmation' && (!mobile || fieldState(index, 'attachment')) && <td data-label="ไฟล์แนบ" className="border p-1.5"><div className="space-y-1"><input value={item.attachment_name || ''} disabled={!fieldState(index,'attachment')} placeholder="ชื่อกำกับ" onChange={e => updateItem(index, { attachment_name: e.target.value })} className="w-full rounded border px-1.5 py-1 text-xs disabled:bg-slate-100" /><input value={item.file_attachment || ''} disabled={!fieldState(index,'attachment')} placeholder="ไฟล์แนบ (URL)" onChange={e => updateItem(index, { file_attachment: e.target.value })} className="w-full rounded border px-1.5 py-1 text-xs disabled:bg-slate-100" /></div></td>}
                 </>}
-                <td data-label="ลบรายการ" className="border p-1 text-center"><button type="button" aria-label={`ลบรายการ ${itemDisplayNumber(index)}`} disabled={items.length === 1} onClick={() => removeItem(index)} className="h-7 w-7 rounded bg-red-500 font-bold text-white hover:bg-red-600 disabled:bg-slate-200">×</button></td>
+                <td data-label="ลบรายการ" className="border p-1 text-center"><button type="button" aria-label={`ลบรายการ ${itemDisplayNumber(index)}`} disabled={items.length === 1 || isAutomaticGiftItem(item, products)} onClick={() => removeItem(index)} className="h-7 w-7 rounded bg-red-500 font-bold text-white hover:bg-red-600 disabled:bg-slate-200">×</button></td>
               </tr>
             ))}</tbody>
           </table>
-          {tubeGiftMissing && <p className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-2 text-sm font-semibold text-amber-800">พบสินค้า TUBE แต่ไม่พบสินค้าของแถมรหัส {TUBE_GIFT_PRODUCT_CODE} ที่เปิดใช้งาน จึงยังไม่สามารถเพิ่มเชือกอัตโนมัติได้</p>}
-          {jumboSharpenerGiftMissing && <p className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-2 text-sm font-semibold text-amber-800">พบสินค้าที่ร่วมรายการ แต่ไม่พบสินค้าของแถมรหัส {JUMBO_SHARPENER_GIFT_PRODUCT_CODE} ที่เปิดใช้งาน จึงยังไม่สามารถเพิ่มกบเหลา JUMBO อัตโนมัติได้</p>}
-          {missingPlasticGiftNames.length > 0 && <p className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-2 text-sm font-semibold text-amber-800">ไม่พบสินค้าหมึกพลาสติกของแถมที่เปิดใช้งาน: {missingPlasticGiftNames.join(', ')}</p>}
+
+
+          {!locked && (automaticGiftSettingsError || automaticGifts.missing.length > 0) && <p role="alert" className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-2 text-sm font-semibold text-amber-800">{automaticGiftSettingsError || `ไม่พบสินค้าของแถมที่เปิดใช้งาน: ${automaticGifts.missing.join(', ')}`}</p>}
           <button type="button" onClick={() => setItems(current => [...current, blankItem(current.length)])} className="prebill-add-row mt-4 rounded bg-slate-600 px-4 py-2 text-sm font-bold text-white hover:bg-slate-700">+ เพิ่มแถว</button>
         </section>
 

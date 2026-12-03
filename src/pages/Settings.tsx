@@ -19,6 +19,7 @@ import { pumpVerifiedRoutingStatus } from '../lib/pumpConfirmRouting'
 import { MOBILE_MODE_ROLES, MOBILE_MODE_INFO, getMobileAccess, canUseSalesMobile, type MobileMode } from '../lib/mobileMode'
 import { authErrorMessage } from '../lib/authErrorMessage'
 import PromotionSettingsPanel from '../components/settings/PromotionSettingsPanel'
+import AutomaticGiftSettingsPanel from '../components/settings/AutomaticGiftSettingsPanel'
 import { fetchAllSupabasePages } from '../lib/supabasePagination'
 
 const SETTINGS_TABS = [
@@ -105,6 +106,7 @@ export default function Settings() {
   const [prefixInput, setPrefixInput] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [activeTab, setActiveTab] = useState<SettingsTabKey>('users')
+  const [promotionTab, setPromotionTab] = useState<'promotions' | 'automatic-gifts'>('promotions')
   const [roleSettingsView, setRoleSettingsView] = useState<RoleSettingsView>('desktop')
 
   // ตั้งค่า activeTab ให้เป็นแท็บแรกที่ user มีสิทธิ์เข้าถึง
@@ -4563,7 +4565,17 @@ export default function Settings() {
 
       {/* โปรโมชั่น Tab */}
       {activeTab === 'promotions' && hasAccess('settings-promotions') && (
-        <PromotionSettingsPanel />
+        <div className="space-y-4">
+          <div className="flex flex-wrap gap-2" aria-label="ประเภทการตั้งค่าโปรโมชั่น">
+            <button type="button" aria-pressed={promotionTab === 'promotions'}
+              className="rounded-lg border px-4 py-2 text-sm font-semibold aria-pressed:border-blue-700 aria-pressed:bg-blue-50 aria-pressed:text-blue-800"
+              onClick={() => setPromotionTab('promotions')}>โปรโมชั่น/ค่าส่ง</button>
+            <button type="button" aria-pressed={promotionTab === 'automatic-gifts'}
+              className="rounded-lg border px-4 py-2 text-sm font-semibold aria-pressed:border-blue-700 aria-pressed:bg-blue-50 aria-pressed:text-blue-800"
+              onClick={() => setPromotionTab('automatic-gifts')}>ของแถมอัตโนมัติ</button>
+          </div>
+          {promotionTab === 'promotions' ? <PromotionSettingsPanel /> : <AutomaticGiftSettingsPanel />}
+        </div>
       )}
 
       {activeTab === 'issue-types' && hasAccess('settings-issue-types') && (

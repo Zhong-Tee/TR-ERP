@@ -207,14 +207,14 @@ export async function fetchFgRmProducts() {
     .range(from, to))
   if (products.length === 0) return []
 
-  const { data: balances, error: balanceError } = await supabase
+  const balances = await fetchAllSupabasePages<{ product_id: string; on_hand: number }>((from, to) => supabase
     .from('inv_stock_balances')
     .select('product_id, on_hand')
-    .in('product_id', products.map((p) => p.id))
-  if (balanceError) throw balanceError
+    .order('product_id')
+    .range(from, to))
 
   const balanceMap = new Map(
-    (balances ?? []).map((b: { product_id: string; on_hand: number }) => [b.product_id, Number(b.on_hand) || 0])
+    balances.map((b) => [b.product_id, Number(b.on_hand) || 0])
   )
   return products.map((p) => ({ ...p, on_hand: balanceMap.get(p.id) ?? 0 }))
 }

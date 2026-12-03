@@ -301,13 +301,6 @@ export default function ProductionCreate() {
       return
     }
 
-    const hasWarnings = draftItems.some((d) => d.warnings.length > 0)
-    if (hasWarnings) {
-      const allWarnings = draftItems.flatMap((d) => d.warnings)
-      setNotifyModal({ open: true, type: 'error', title: 'วัตถุดิบไม่เพียงพอ', message: allWarnings.join('\n') })
-      return
-    }
-
     setSaving(true)
     try {
       const items = draftItems.map((d) => ({ product_id: d.product_id, qty: d.qty }))
