@@ -47,8 +47,18 @@ type TransferIndexRow = {
 }
 type UserRow = { id: string; username: string | null; email: string | null }
 type SourceStockRow = { product_id: string; qty: number | string; pr_products: { product_code: string; product_name: string; unit_name: string | null } }
-type TransferDetailItem = { id: string; qty: number | string; product_id: string; pr_products: { product_code: string; product_name: string; unit_name: string | null } }
-type TransferDbRow = Omit<TransferRow, 'from_code' | 'to_code' | 'item_count' | 'product_codes' | 'product_names' | 'selected_product_qty' | 'selected_product_unit'> & { created_by: string }
+type TransferBalances = {
+  source_qty_before: number | null
+  source_qty_after: number | null
+  destination_qty_before: number | null
+  destination_qty_after: number | null
+}
+type TransferDetailItem = TransferBalances & { id: string; qty: number | string; product_id: string; pr_products: { product_code: string; product_name: string; unit_name: string | null } }
+type TransferQuantityRow = TransferBalances & Pick<ProductStock, 'product_id' | 'product_code' | 'product_name' | 'unit_name' | 'qty'>
+type TransferReview = { fromId: string; toId: string; fromCode: string; toCode: string; items: TransferQuantityRow[]; draftId?: string }
+type TransferDbRow = Omit<TransferRow, 'from_code' | 'to_code' | 'item_count' | 'product_codes' | 'product_names' | 'selected_product_qty' | 'selected_product_unit'> & {
+  wh_stock_transfer_items: TransferIndexRow[]
+}
 
 const statusLabel = {
   draft: { text: 'ร่าง', css: 'bg-amber-100 text-amber-700' },
@@ -67,6 +77,35 @@ function errorMessage(error: unknown) {
   return 'เกิดข้อผิดพลาด'
 }
 
+function TransferQuantities({ items, fromCode, toCode }: Pick<TransferReview, 'items' | 'fromCode' | 'toCode'>) {
+  return (
+    <div className="overflow-x-auto rounded-xl border">
+      <table className="w-full text-sm">
+        <thead className="bg-gray-50 text-gray-700">
+          <tr>
+            <th rowSpan={2} className="p-3 text-left">สินค้า</th>
+            <th rowSpan={2} className="p-3 text-right">จำนวนย้าย</th>
+            <th colSpan={2} scope="colgroup" className="border-l px-3 py-2 text-center">ต้นทาง {fromCode}</th>
+            <th colSpan={2} scope="colgroup" className="border-l px-3 py-2 text-center">ปลายทาง {toCode}</th>
+          </tr>
+          <tr>{['ก่อนย้าย', 'หลังย้าย', 'ก่อนย้าย', 'หลังย้าย'].map((label, index) => (
+            <th key={`${label}-${index}`} scope="col" className={`whitespace-nowrap px-3 pb-2 text-right text-xs ${index % 2 === 0 ? 'border-l' : ''}`}>{label}</th>
+          ))}</tr>
+        </thead>
+        <tbody className="divide-y">
+          {items.map(item => <tr key={item.product_id}>
+            <th scope="row" className="p-3 text-left"><span className="block">{item.product_code}</span><span className="font-normal text-gray-600">{item.product_name}</span></th>
+            <td className="whitespace-nowrap p-3 text-right font-semibold">{item.qty.toLocaleString()} {item.unit_name?.trim() || 'ชิ้น'}</td>
+            {[item.source_qty_before, item.source_qty_after, item.destination_qty_before, item.destination_qty_after].map((qty, index) => (
+              <td key={index} className={`px-3 py-2 text-right tabular-nums ${index % 2 === 0 ? 'border-l' : 'font-semibold'} ${qty != null && qty < 0 ? 'text-red-700' : ''}`}>{qty == null ? '—' : Number(qty).toLocaleString()}</td>
+            ))}
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 export default function WarehouseTransfers() {
   const navigate = useNavigate()
   const route = useLocation()
@@ -77,6 +116,13 @@ export default function WarehouseTransfers() {
   const [manageOpen, setManageOpen] = useState(false)
   const [detail, setDetail] = useState<TransferRow | null>(null)
   const [detailItems, setDetailItems] = useState<TransferDetailItem[]>([])
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailError, setDetailError] = useState('')
+  const [review, setReview] = useState<TransferReview | null>(null)
+  const [reviewLoading, setReviewLoading] = useState(false)
+  const [reviewNeedsRefresh, setReviewNeedsRefresh] = useState(false)
+  const [reviewError, setReviewError] = useState('')
+  const [createError, setCreateError] = useState('')
   const [cancelTarget, setCancelTarget] = useState<TransferRow | null>(null)
   const [fromId, setFromId] = useState('')
   const [toId, setToId] = useState('')
@@ -93,7 +139,13 @@ export default function WarehouseTransfers() {
   const [historyProduct, setHistoryProduct] = useState<{ product_code: string; product_name: string } | null>(null)
 
   useEffect(() => { void loadAll() }, [initialProductId]) // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (fromId) void loadSourceStock(fromId); else setSourceStock([]) }, [fromId])
+  useEffect(() => {
+    setSourceStock([])
+    if (!fromId) return
+    const controller = new AbortController()
+    void loadSourceStock(fromId, controller.signal)
+    return () => controller.abort()
+  }, [fromId])
   useEffect(() => {
     if (!initialProductId || lines.some((line) => line.product_id === initialProductId)) return
     const product = sourceStock.find((row) => row.product_id === initialProductId)
@@ -103,28 +155,21 @@ export default function WarehouseTransfers() {
   async function loadAll() {
     setLoading(true)
     try {
-      const [locationRes, transferRes, itemRes, usersRes] = await Promise.all([
+      const [locationRes, transferRes, usersRes] = await Promise.all([
         supabase.from('wh_storage_locations').select('*').order('sort_order').order('code'),
-        supabase.from('wh_stock_transfers').select('*').order('created_at', { ascending: false }).limit(500),
-        supabase.from('wh_stock_transfer_items').select('transfer_id, product_id, qty, pr_products(product_code, product_name, unit_name)'),
+        supabase.from('wh_stock_transfers').select('*, wh_stock_transfer_items(transfer_id, product_id, qty, pr_products(product_code, product_name, unit_name))')
+          .order('created_at', { ascending: false }).limit(500),
         supabase.from('us_users').select('id, username, email'),
       ])
       if (locationRes.error) throw locationRes.error
       if (transferRes.error) throw transferRes.error
-      if (itemRes.error) throw itemRes.error
       setLocations((locationRes.data || []) as StorageLocation[])
       const locationData = (locationRes.data || []) as unknown as StorageLocation[]
-      const itemData = (itemRes.data || []) as unknown as TransferIndexRow[]
       const userData = (usersRes.data || []) as unknown as UserRow[]
       const transferData = (transferRes.data || []) as unknown as TransferDbRow[]
       const locationMap = new Map(locationData.map((row) => [row.id, row.code]))
-      const countMap = new Map<string, number>()
-      itemData.forEach((row) => countMap.set(row.transfer_id, (countMap.get(row.transfer_id) || 0) + 1))
-      const productTransferIds = initialProductId
-        ? new Set(itemData.filter((row) => row.product_id === initialProductId).map((row) => row.transfer_id))
-        : null
       let selectedProduct = initialProductId
-        ? itemData.find((row) => row.product_id === initialProductId)?.pr_products || null
+        ? transferData.flatMap(row => row.wh_stock_transfer_items).find(row => row.product_id === initialProductId)?.pr_products || null
         : null
       if (initialProductId && !selectedProduct) {
         const { data: productData } = await supabase
@@ -136,8 +181,7 @@ export default function WarehouseTransfers() {
       }
       setHistoryProduct(selectedProduct)
       const userMap = new Map(userData.map((row) => [row.id, row.username || row.email || row.id]))
-      setTransfers(transferData.filter((row) => !productTransferIds || productTransferIds.has(row.id)).map((row) => {
-        const transferItems = itemData.filter((item) => item.transfer_id === row.id)
+      setTransfers(transferData.filter(row => !initialProductId || row.wh_stock_transfer_items.some(item => item.product_id === initialProductId)).map(({ wh_stock_transfer_items: transferItems, ...row }) => {
         const selectedProductItems = initialProductId
           ? transferItems.filter((item) => item.product_id === initialProductId)
           : []
@@ -145,7 +189,7 @@ export default function WarehouseTransfers() {
           ...row,
           from_code: locationMap.get(row.from_location_id) || '-',
           to_code: locationMap.get(row.to_location_id) || '-',
-          item_count: countMap.get(row.id) || 0,
+          item_count: transferItems.length,
           created_by: userMap.get(row.created_by) || row.created_by,
           product_codes: [...new Set(transferItems.map((item) => item.pr_products?.product_code).filter(Boolean))].join(', '),
           product_names: [...new Set(transferItems.map((item) => item.pr_products?.product_name).filter(Boolean))].join(', '),
@@ -162,13 +206,15 @@ export default function WarehouseTransfers() {
     }
   }
 
-  async function loadSourceStock(locationId: string) {
+  async function loadSourceStock(locationId: string, signal: AbortSignal) {
     const { data, error } = await supabase
       .from('wh_location_stock')
       .select('product_id, qty, pr_products!inner(product_code, product_name, unit_name)')
       .eq('location_id', locationId)
       .gt('qty', 0)
       .order('product_id')
+      .abortSignal(signal)
+    if (signal.aborted) return
     if (error) {
       setMessage({ type: 'error', text: error.message })
       return
@@ -199,39 +245,86 @@ export default function WarehouseTransfers() {
   }, [transfers, historySearch, statusFilter])
 
   function addProduct(row: ProductStock) {
-    if (lines.some((line) => line.product_id === row.product_id)) return
-    setLines((current) => [...current, { ...row, transfer_qty: '' }])
+    setLines(current => current.some(line => line.product_id === row.product_id) ? current : [...current, { ...row, transfer_qty: '' }])
   }
 
-  async function saveTransfer(post: boolean) {
+  function buildTransferItems() {
+    setCreateError('')
     if (!fromId || !toId || fromId === toId) {
-      setMessage({ type: 'error', text: 'กรุณาเลือกต้นทางและปลายทางคนละจุด' })
-      return
+      setCreateError('กรุณาเลือกต้นทางและปลายทางคนละจุด')
+      return null
     }
-    const items = lines.map((line) => ({ product_id: line.product_id, qty: Number(line.transfer_qty) }))
-    if (!items.length || items.some((item) => !Number.isFinite(item.qty) || item.qty <= 0)) {
-      setMessage({ type: 'error', text: 'กรุณาระบุจำนวนย้ายให้ถูกต้อง' })
-      return
+    const items = lines.map(line => ({ ...line, qty: Number(line.transfer_qty) }))
+    if (!items.length || items.some(item => !Number.isFinite(item.qty) || item.qty <= 0 || item.qty !== Number(item.qty.toFixed(2)))) {
+      setCreateError('กรุณาระบุจำนวนย้ายมากกว่า 0 และทศนิยมไม่เกิน 2 ตำแหน่ง')
+      return null
     }
-    const over = lines.find((line) => Number(line.transfer_qty) > line.qty)
+    return items
+  }
+
+  async function loadReview(target: Omit<TransferReview, 'items'> & { items: ProductStock[] }) {
+    setReviewLoading(true)
+    setReviewError('')
+    try {
+      const ids = target.items.map(item => item.product_id)
+      const requests = []
+      for (let offset = 0; offset < ids.length; offset += 100) {
+        requests.push(supabase.from('wh_location_stock').select('product_id,location_id,qty')
+          .in('location_id', [target.fromId, target.toId]).in('product_id', ids.slice(offset, offset + 100)))
+      }
+      const stocks = new Map<string, number>()
+      for (const { data, error } of await Promise.all(requests)) {
+        if (error) throw error
+        for (const row of data ?? []) stocks.set(`${row.product_id}:${row.location_id}`, Number(row.qty))
+      }
+      setReview({ ...target, items: target.items.map(item => {
+        const source = stocks.get(`${item.product_id}:${target.fromId}`) ?? 0
+        const destination = stocks.get(`${item.product_id}:${target.toId}`) ?? 0
+        return { ...item, source_qty_before: source, source_qty_after: Number((source - item.qty).toFixed(2)),
+          destination_qty_before: destination, destination_qty_after: Number((destination + item.qty).toFixed(2)) }
+      }) })
+      setReviewNeedsRefresh(false)
+    } catch (error) {
+      if (review) setReviewError(`โหลดยอดล่าสุดไม่สำเร็จ: ${errorMessage(error)}`)
+      else if (target.draftId) setDetailError(`โหลดยอดล่าสุดไม่สำเร็จ: ${errorMessage(error)}`)
+      else setCreateError(`โหลดยอดล่าสุดไม่สำเร็จ: ${errorMessage(error)}`)
+    } finally {
+      setReviewLoading(false)
+    }
+  }
+
+  function reviewNewTransfer() {
+    const items = buildTransferItems()
+    if (!items) return
+    void loadReview({ fromId, toId, fromCode: locations.find(l => l.id === fromId)?.code ?? '',
+      toCode: locations.find(l => l.id === toId)?.code ?? '', items })
+  }
+
+  async function saveDraft() {
+    const items = buildTransferItems()
+    if (!items) return
+    const over = items.find(item => item.qty > (sourceStock.find(row => row.product_id === item.product_id)?.qty ?? 0))
     if (over) {
-      setMessage({ type: 'error', text: `${over.product_code} มีที่ต้นทางไม่เพียงพอ` })
+      setCreateError(`${over.product_code} มีที่ต้นทางไม่เพียงพอ`)
       return
     }
     setSaving(true)
-    const { error } = await supabase.rpc('rpc_create_stock_transfer', {
-      p_from_location_id: fromId,
-      p_to_location_id: toId,
-      p_items: items,
-      p_note: note || null,
-      p_post: post,
-    })
-    setSaving(false)
-    if (error) {
-      setMessage({ type: 'error', text: error.message })
-      return
+    try {
+      const { error } = await supabase.rpc('rpc_create_stock_transfer', {
+        p_from_location_id: fromId, p_to_location_id: toId, p_items: items.map(({ product_id, qty }) => ({ product_id, qty })),
+        p_note: note || null, p_post: false,
+      })
+      if (error) throw error
+      await finishNewTransfer('บันทึกใบย้ายฉบับร่างแล้ว')
+    } catch (error) {
+      setCreateError(errorMessage(error))
+    } finally {
+      setSaving(false)
     }
-    setMessage({ type: 'success', text: post ? 'ยืนยันการย้ายตำแหน่งเรียบร้อยแล้ว' : 'บันทึกใบย้ายฉบับร่างแล้ว' })
+  }
+
+  async function finishNewTransfer(text: string) {
+    setMessage({ type: 'success', text })
     setCreateOpen(false)
     setFromId(''); setToId(''); setLines([]); setNote(''); setProductSearch('')
     navigate('/warehouse/transfers', { replace: true })
@@ -240,22 +333,53 @@ export default function WarehouseTransfers() {
 
   async function openDetail(row: TransferRow) {
     setDetail(row)
+    setDetailItems([])
+    setDetailError('')
+    setDetailLoading(true)
     const { data, error } = await supabase
       .from('wh_stock_transfer_items')
-      .select('id, qty, product_id, pr_products!inner(product_code, product_name, unit_name)')
+      .select('id, qty, product_id, source_qty_before, source_qty_after, destination_qty_before, destination_qty_after, pr_products!inner(product_code, product_name, unit_name)')
       .eq('transfer_id', row.id)
-    if (error) setMessage({ type: 'error', text: error.message })
+      .order('product_id')
+    if (error) setDetailError(error.message)
     setDetailItems((data || []) as unknown as TransferDetailItem[])
+    setDetailLoading(false)
   }
 
-  async function postDraft(id: string) {
+  function reviewDraft() {
+    if (!detail || !detailItems.length) return
+    setDetailError('')
+    void loadReview({ fromId: detail.from_location_id, toId: detail.to_location_id, fromCode: detail.from_code, toCode: detail.to_code,
+      draftId: detail.id, items: detailItems.map(item => ({ ...item.pr_products, product_id: item.product_id, qty: Number(item.qty) })) })
+  }
+
+  async function postReviewedTransfer() {
+    if (!review || saving || reviewLoading || reviewNeedsRefresh || review.items.some(item => (item.source_qty_after ?? 0) < 0)) return
     setSaving(true)
-    const { error } = await supabase.rpc('rpc_post_stock_transfer', { p_transfer_id: id })
-    setSaving(false)
-    if (error) return setMessage({ type: 'error', text: error.message })
-    setDetail(null)
-    setMessage({ type: 'success', text: 'ยืนยันใบย้ายเรียบร้อยแล้ว' })
-    await loadAll()
+    setReviewError('')
+    const expected = review.items.map(({ product_id, qty, source_qty_before, destination_qty_before }) => ({ product_id, qty, source_qty_before, destination_qty_before }))
+    try {
+      const { error } = review.draftId
+        ? await supabase.rpc('rpc_post_stock_transfer', { p_transfer_id: review.draftId, p_expected: expected })
+        : await supabase.rpc('rpc_create_stock_transfer', { p_from_location_id: review.fromId, p_to_location_id: review.toId,
+          p_items: expected, p_note: note || null, p_post: true })
+      if (error) {
+        if (error.details === 'stock_transfer_changed' || error.code === '40P01' || error.code === '40001') setReviewNeedsRefresh(true)
+        throw error
+      }
+      setReview(null)
+      if (review.draftId) {
+        setDetail(null)
+        setMessage({ type: 'success', text: 'ยืนยันใบย้ายเรียบร้อยแล้ว' })
+        await loadAll()
+      } else {
+        await finishNewTransfer('ยืนยันการย้ายตำแหน่งเรียบร้อยแล้ว')
+      }
+    } catch (error) {
+      setReviewError(errorMessage(error))
+    } finally {
+      setSaving(false)
+    }
   }
 
   async function cancelTransfer(id: string) {
@@ -341,7 +465,8 @@ export default function WarehouseTransfers() {
         </div>
       </div>
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} contentClassName="max-w-6xl">
+      <Modal open={createOpen && !review} onClose={() => { if (!saving && !reviewLoading) setCreateOpen(false) }}
+        showCloseButton={!saving && !reviewLoading} contentClassName="max-w-6xl">
         <div className="p-6">
           <h2 className="text-xl font-bold">สร้างใบย้ายตำแหน่ง</h2>
           <p className="mb-5 text-sm text-gray-500">เลือกต้นทางก่อน ระบบจะแสดงเฉพาะสินค้าที่มีอยู่ในจุดนั้น</p>
@@ -364,7 +489,12 @@ export default function WarehouseTransfers() {
               </div>
             </div>
           </div>
-          <div className="mt-6 flex justify-end gap-2"><button onClick={() => setCreateOpen(false)} className="rounded-xl border px-4 py-2">ปิด</button><button disabled={saving} onClick={() => void saveTransfer(false)} className="rounded-xl border border-amber-400 px-4 py-2 font-semibold text-amber-700 disabled:opacity-50">บันทึกร่าง</button><button disabled={saving} onClick={() => void saveTransfer(true)} className="rounded-xl bg-blue-600 px-4 py-2 font-semibold text-white disabled:opacity-50">ยืนยันการย้าย</button></div>
+          {createError && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-800">{createError}</p>}
+          <div className="mt-6 flex flex-wrap justify-end gap-2">
+            <button disabled={saving || reviewLoading} onClick={() => setCreateOpen(false)} className="rounded-xl border px-4 py-2">ปิด</button>
+            <button disabled={saving || reviewLoading} onClick={() => void saveDraft()} className="rounded-xl border border-amber-400 px-4 py-2 font-semibold text-amber-700 disabled:opacity-50">บันทึกร่าง</button>
+            <button disabled={saving || reviewLoading} onClick={reviewNewTransfer} className="rounded-xl bg-blue-600 px-4 py-2 font-semibold text-white disabled:opacity-50">{reviewLoading ? 'กำลังโหลดยอด…' : 'ตรวจสอบก่อนย้าย'}</button>
+          </div>
         </div>
       </Modal>
 
@@ -372,8 +502,45 @@ export default function WarehouseTransfers() {
         <div className="p-6"><h2 className="mb-4 text-xl font-bold">จัดการจุดจัดเก็บ</h2><div className="grid gap-2 sm:grid-cols-[140px_1fr_150px_auto]"><input value={newLocation.code} onChange={(e) => setNewLocation((v) => ({ ...v, code: e.target.value }))} placeholder="รหัส เช่น B-05" className="rounded-lg border p-2" /><input value={newLocation.name} onChange={(e) => setNewLocation((v) => ({ ...v, name: e.target.value }))} placeholder="ชื่อจุดจัดเก็บ" className="rounded-lg border p-2" /><select value={newLocation.location_type} onChange={(e) => setNewLocation((v) => ({ ...v, location_type: e.target.value }))} className="rounded-lg border p-2"><option value="picking">จุดหยิบหลัก</option><option value="reserve">เก็บสำรอง</option><option value="hold">พัก/รอตรวจ</option></select><button onClick={() => void createLocation()} className="rounded-lg bg-blue-600 px-4 py-2 text-white">เพิ่ม</button></div><div className="mt-5 divide-y rounded-xl border">{locations.map((location) => <div key={location.id} className="flex items-center justify-between p-3"><span><b>{location.code}</b>{location.name ? ` — ${location.name}` : ''}</span><span className="text-xs text-gray-500">{location.location_type === 'picking' ? 'จุดหยิบหลัก' : location.location_type === 'reserve' ? 'เก็บสำรอง' : 'พัก/รอตรวจ'}</span></div>)}</div></div>
       </Modal>
 
-      <Modal open={!!detail} onClose={() => setDetail(null)} contentClassName="max-w-2xl">
-        {detail && <div className="p-6"><div className="mb-4"><h2 className="text-xl font-bold">{detail.transfer_no}</h2><p className="text-sm text-gray-500">{detail.from_code} → {detail.to_code} · {formatDate(detail.posted_at || detail.created_at)}</p></div><div className="divide-y rounded-xl border">{detailItems.map((item) => <div key={item.id} className="flex justify-between p-3"><span><b>{item.pr_products.product_code}</b> — {item.pr_products.product_name}</span><b>{Number(item.qty).toLocaleString()} {item.pr_products.unit_name || 'ชิ้น'}</b></div>)}</div>{detail.note && <p className="mt-3 rounded-lg bg-gray-50 p-3 text-sm">หมายเหตุ: {detail.note}</p>}<div className="mt-5 flex justify-end gap-2">{detail.status === 'draft' && <button disabled={saving} onClick={() => void postDraft(detail.id)} className="rounded-xl bg-blue-600 px-4 py-2 font-semibold text-white">ยืนยันใบย้าย</button>}{detail.status !== 'cancelled' && <button disabled={saving} onClick={() => setCancelTarget(detail)} className="rounded-xl border border-red-300 px-4 py-2 font-semibold text-red-600">ยกเลิกใบย้าย</button>}</div></div>}
+      <Modal open={!!detail && !review} onClose={() => { if (!saving && !reviewLoading) setDetail(null) }}
+        showCloseButton={!saving && !reviewLoading} contentClassName="max-w-4xl">
+        {detail && <div className="space-y-4 p-6">
+          <div className="pr-8">
+            <h2 className="text-xl font-bold">{detail.transfer_no}</h2>
+            <p className="text-sm text-gray-500">{detail.from_code} → {detail.to_code} · {formatDate(detail.posted_at || detail.created_at)} · {statusLabel[detail.status].text}</p>
+          </div>
+          {detailLoading ? <p className="text-sm text-gray-600">กำลังโหลดรายการสินค้า…</p> : detailItems.length > 0 && <>
+            {detail.posted_at && <p className="text-sm text-gray-600">{detailItems.some(item => item.source_qty_before != null)
+              ? 'ยอดก่อน–หลัง ณ เวลายืนยันใบย้าย' : 'ใบย้ายนี้มีเฉพาะประวัติจำนวนที่ย้าย'}</p>}
+            <TransferQuantities fromCode={detail.from_code} toCode={detail.to_code}
+              items={detailItems.map(item => ({ ...item, ...item.pr_products, qty: Number(item.qty) }))} />
+          </>}
+          {detail.note && <p className="rounded-lg bg-gray-50 p-3 text-sm">หมายเหตุ: {detail.note}</p>}
+          {detailError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{detailError}</p>}
+          <div className="flex flex-wrap justify-end gap-2">
+            {detail.status === 'draft' && <button disabled={saving || reviewLoading || detailLoading || !detailItems.length} onClick={reviewDraft}
+              className="rounded-xl bg-blue-600 px-4 py-2 font-semibold text-white disabled:opacity-50">{reviewLoading ? 'กำลังโหลดยอด…' : 'ตรวจสอบก่อนยืนยันใบย้าย'}</button>}
+            {detail.status !== 'cancelled' && <button disabled={saving || reviewLoading} onClick={() => setCancelTarget(detail)} className="rounded-xl border border-red-300 px-4 py-2 font-semibold text-red-600">ยกเลิกใบย้าย</button>}
+          </div>
+        </div>}
+      </Modal>
+
+      <Modal open={!!review} onClose={() => { if (!saving && !reviewLoading) setReview(null) }}
+        showCloseButton={!saving && !reviewLoading} ariaLabelledby="stock-transfer-review" contentClassName="max-w-4xl">
+        {review && <div className="space-y-4 p-6">
+          <h2 id="stock-transfer-review" className="pr-8 text-xl font-bold">ตรวจสอบยอดก่อนย้าย</h2>
+          <p className="text-sm text-gray-600">{review.fromCode} → {review.toCode} · {review.items.length.toLocaleString()} รายการสินค้า</p>
+          <TransferQuantities items={review.items} fromCode={review.fromCode} toCode={review.toCode} />
+          {review.items.some(item => (item.source_qty_after ?? 0) < 0) && (
+            <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">ยอดต้นทางไม่พอสำหรับรายการที่แสดงตัวเลขสีแดง</p>)}
+          {reviewError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{reviewError}</p>}
+          <div className="flex flex-wrap justify-end gap-2">
+            <button disabled={saving || reviewLoading} onClick={() => setReview(null)} className="rounded-xl border px-4 py-2">กลับ</button>
+            <button disabled={saving || reviewLoading} onClick={() => void loadReview(review)} className="rounded-xl border px-4 py-2 text-blue-700">{reviewLoading ? 'กำลังโหลดยอด…' : 'โหลดยอดล่าสุด'}</button>
+            <button disabled={saving || reviewLoading || reviewNeedsRefresh || review.items.some(item => (item.source_qty_after ?? 0) < 0)}
+              onClick={() => void postReviewedTransfer()} className="rounded-xl bg-blue-600 px-4 py-2 font-semibold text-white disabled:opacity-50">{saving ? 'กำลังยืนยัน…' : 'ยืนยันการย้าย'}</button>
+          </div>
+        </div>}
       </Modal>
 
       <Modal
