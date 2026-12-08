@@ -165,5 +165,79 @@ for (const tax_id of ['0125567024622','012556702462','012556702462A']) {
  await denied(()=>db.query('SELECT or_tax_validate($1)',[{...identity,tax_id}]),/เลขตรวจสอบ|13 หลัก/)
 }
 assert.equal((await db.query('SELECT count(*) n FROM or_tax_audit WHERE order_id=$1',[formatted])).rows[0].n,4);assertions++
+
+// Combining the Marketplace review lock with both production RPCs blocked SP orders.
+const baseline = readFileSync('supabase/migrations/20261104140132_production_baseline.sql','utf8')
+await db.exec(`
+  ALTER TABLE or_orders ADD source_marketplace_order_id uuid, ADD updated_at timestamptz, ADD customer_name text;
+  CREATE TABLE mp_orders(id uuid PRIMARY KEY,billed_order_id uuid);
+  CREATE TABLE or_order_items(order_id uuid, quantity integer);
+`)
+await db.exec(readFileSync('supabase/migrations/20261105090000_fix_marketplace_generated_receivable_guards.sql','utf8'))
+for (const name of ['or_apply_payment_review_status','guard_marketplace_order_item']) {
+  const start = baseline.indexOf(`CREATE FUNCTION public.${name}(`)
+  await db.exec(baseline.slice(start,baseline.indexOf('END $$;',start)+7))
+}
+const marketplace = '30000000-0000-0000-0000-000000000097'
+await db.query(`INSERT INTO or_orders(id,bill_no,status,source_marketplace_order_id,customer_name,admin_user,total_amount,billing_details)
+  VALUES($1,'SP-TEST','รอตรวจคำสั่งซื้อ',$2,'ลูกค้าทดสอบ','seller',1070,$3)`,[marketplace,head,identity])
+await db.query('INSERT INTO mp_orders VALUES($1,$2)',[head,marketplace])
+await db.query('INSERT INTO or_order_items VALUES($1,4)',[marketplace])
+await db.exec(`
+  CREATE TRIGGER trg_guard_marketplace_review_order BEFORE DELETE OR UPDATE ON or_orders
+    FOR EACH ROW EXECUTE FUNCTION public.guard_marketplace_review_order();
+  CREATE TRIGGER trg_guard_marketplace_order_item BEFORE INSERT OR DELETE OR UPDATE ON or_order_items
+    FOR EACH ROW EXECUTE FUNCTION public.guard_marketplace_order_item();
+  GRANT USAGE ON SCHEMA auth TO authenticated;
+  GRANT SELECT, UPDATE, DELETE ON or_orders TO authenticated;
+  GRANT SELECT ON mp_orders TO authenticated;
+  GRANT SELECT, UPDATE ON or_order_items TO authenticated;
+`)
+const reviewOrder = () => db.query(`SELECT or_apply_payment_review_status($1,'ใบสั่งงาน','order_review') AS status`,[marketplace])
+const reviewLock = /บิล Marketplace อยู่ระหว่างรอตรวจคำสั่งซื้อ/
+await db.exec('SET ROLE authenticated')
+await denied(()=>action(marketplace,'invoice','approve'),reviewLock)
+await denied(reviewOrder,/รอบัญชีอนุมัติใบกำกับภาษี/)
+await db.exec('RESET ROLE')
+await db.exec(readFileSync('supabase/migrations/20261208100000_allow_marketplace_tax_invoice_approval.sql','utf8'))
+
+const approvalPatch = {tax_workflow:{invoice:{status:'approved',by:actor}}}
+const updateDetails = patch => db.query('UPDATE or_orders SET billing_details=billing_details||$1 WHERE id=$2',[patch,marketplace])
+await db.exec("SET ROLE authenticated; SELECT set_config('app.tax_write','yes',false)")
+await denied(()=>updateDetails(approvalPatch),reviewLock)
+await db.exec('RESET ROLE')
+await denied(()=>updateDetails({...approvalPatch,tax_customer_name:'ชื่อที่แก้'}),reviewLock)
+await denied(()=>updateDetails({tax_workflow:{...approvalPatch.tax_workflow,withholding:{status:'approved'}}}),reviewLock)
+await denied(()=>db.query('UPDATE or_orders SET total_amount=1,billing_details=billing_details||$1 WHERE id=$2',[approvalPatch,marketplace]),reviewLock)
+await denied(()=>db.query("UPDATE or_orders SET status='ใบสั่งงาน',billing_details=billing_details||$1 WHERE id=$2",[approvalPatch,marketplace]),reviewLock)
+await db.exec("SELECT set_config('app.tax_write','',false); SET ROLE authenticated")
+
+await uid(sales)
+await denied(()=>action(marketplace,'invoice','approve'),/ไม่มีสิทธิ์เมนู|เฉพาะบัญชี/)
+await uid(actor)
+await denied(()=>action(marketplace,'invoice','approve',{expected_total:1000}),/ข้อมูลเปลี่ยนแล้ว/)
+await action(marketplace,'invoice','approve',{reason:'ตรวจแล้ว'})
+const approved = (await db.query(`SELECT status, customer_name, billing_details, receivable_amount
+  FROM or_orders WHERE id=$1`,[marketplace])).rows[0]
+const {tax_workflow,...remainingDetails} = approved.billing_details
+assert.equal(tax_workflow.invoice.status,'approved')
+assert.equal(tax_workflow.invoice.by,actor)
+assert.deepEqual(remainingDetails,identity)
+assert.equal(approved.status,'รอตรวจคำสั่งซื้อ')
+assert.equal(approved.receivable_amount,'1070.00')
+assertions+=5
+
+await denied(()=>action(marketplace,'invoice','approve'),/สถานะคำขอไม่รองรับ/)
+await denied(()=>db.query('UPDATE or_orders SET total_amount=1 WHERE id=$1',[marketplace]),reviewLock)
+await denied(()=>db.query("UPDATE or_orders SET customer_name='ชื่อที่แก้' WHERE id=$1",[marketplace]),reviewLock)
+await denied(()=>updateDetails({tax_customer_address:'ที่อยู่ที่แก้'}),reviewLock)
+await denied(()=>db.query('UPDATE or_order_items SET quantity=1 WHERE order_id=$1',[marketplace]),reviewLock)
+await denied(()=>db.query('UPDATE or_orders SET source_marketplace_order_id=null WHERE id=$1',[marketplace]),/ไม่สามารถเปลี่ยนที่มา/)
+await denied(()=>db.query('DELETE FROM or_orders WHERE id=$1',[marketplace]),reviewLock)
+assert.equal((await reviewOrder()).rows[0].status,'ใบสั่งงาน');assertions++
+await db.exec('RESET ROLE')
+const audit = (await db.query('SELECT kind,action,reason,actor_id FROM or_tax_audit WHERE order_id=$1',[marketplace])).rows
+assert.deepEqual(audit,[{kind:'invoice',action:'approve',reason:'ตรวจแล้ว',actor_id:actor}]);assertions++
+
 console.log(`PASS: ${assertions} PostgreSQL workflow/payment assertions; no external database used`)
 await db.close()
