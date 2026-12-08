@@ -2,6 +2,7 @@ import { useSearchParams } from 'react-router-dom'
 import { useMenuAccess } from '../contexts/MenuAccessContext'
 import ReceivingCaseForm from '../components/purchase/ReceivingCaseForm'
 import GRStockContext from '../components/purchase/GRStockContext'
+import PurchaseFreightModal, { FREIGHT_LABELS } from '../components/purchase/PurchaseFreightModal'
 import { loadGRCurrentStock } from '../lib/grCurrentStock'
 import type { GRCurrentStock } from '../lib/grCurrentStock'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -12,6 +13,7 @@ import type { InventoryGR, InventoryPO, POShipmentEntry } from '../types'
 import {
   loadGRList,
   loadGRDetail,
+  loadPODetail,
   cancelGoodsReceipt,
   loadPOsForGR,
   loadPOItemsForGR,
@@ -116,6 +118,11 @@ function formatMoney(value?: number | null, minimumFractionDigits = 2, maximumFr
 function formatTotalPerPiece(total?: number | null, perPiece?: number | null) {
   if (total == null && perPiece == null) return '-'
   return `${formatMoney(total, 2, 2)} / ${formatMoney(perPiece, 2, 4)} บาท`
+}
+
+function freightEstimate(total: number | null | undefined, quantity: number) {
+  if (total == null) return 'รอกรอก'
+  return quantity > 0 ? `${formatMoney(Number(total))} บาท · ${formatMoney(Number(total) / quantity, 2, 4)} บาท/ชิ้น` : `${formatMoney(Number(total))} บาท`
 }
 
 function getEtaMeta(value?: string | null) {
@@ -228,6 +235,8 @@ export default function PurchaseGR() {
   const [cancelReason, setCancelReason] = useState('')
   const [cancelError, setCancelError] = useState('')
   const [cancelSaving, setCancelSaving] = useState(false)
+  const [freightEditor, setFreightEditor] = useState<{ po: InventoryPO; gr?: InventoryGR } | null>(null)
+  const [freightLoading, setFreightLoading] = useState(false)
   const posCacheRef = useRef<{ newPOs: InventoryPO[]; partialPOs: InventoryPO[] } | null>(null)
   const receiveItemsRef = useRef<ReceiveItem[]>([])
   const pendingImageSelectionRef = useRef<PendingImageSelection | null>(null)
@@ -708,6 +717,39 @@ export default function PurchaseGR() {
     }
   }
 
+  async function openFreightEditor(poId: string, gr?: InventoryGR) {
+    setFreightLoading(true)
+    try {
+      const po = await loadPODetail(poId, canSeeFinancial)
+      setFreightEditor({ po, gr })
+    } catch {
+      showMessage({ title: 'เกิดข้อผิดพลาด', message: 'โหลดค่าขนส่งของใบสั่งซื้อไม่สำเร็จ' })
+    } finally {
+      setFreightLoading(false)
+    }
+  }
+
+  async function refreshAfterFreight() {
+    if (!freightEditor) return
+    const { po, gr } = freightEditor
+    setFreightEditor(null)
+    if (gr) {
+      await openDetail(gr)
+    } else {
+      try {
+        const refreshed = await loadPODetail(po.id, canSeeFinancial)
+        setSelectedPO(current => current?.id === po.id ? {
+          ...current,
+          intl_shipping_cost_thb: refreshed.intl_shipping_cost_thb,
+          inbound_freight_thb: refreshed.inbound_freight_thb,
+        } : current)
+      } catch {
+        showMessage({ title: 'บันทึกค่าขนส่งแล้ว', message: 'โหลดข้อมูลล่าสุดไม่สำเร็จ กรุณาเปิดใบตรวจรับอีกครั้ง' })
+      }
+    }
+    await loadAll(true)
+  }
+
   async function handleCancelGR(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!viewing || cancelSaving) return
@@ -776,13 +818,12 @@ export default function PurchaseGR() {
       unitPriceByProductId[poItem.product_id] = Number(poItem.unit_price)
     })
 
-    const poTotalReceived = poItems.reduce((sum, poItem) => sum + (Number(poItem.qty_received_total) || 0), 0)
     const poTotalOrdered = poItems.reduce((sum, poItem) => sum + (Number(poItem.qty) || 0), 0)
-    const intlShippingTotal = (viewing as any)?.inv_po?.intl_shipping_cost_thb
-    const intlDenominator = poTotalReceived > 0 ? poTotalReceived : poTotalOrdered
+    const originShipping = viewing?.inv_po?.intl_shipping_cost_thb
+    const inboundShipping = viewing?.inv_po?.inbound_freight_thb
     const intlShippingPerPiece =
-      intlShippingTotal != null && intlDenominator > 0
-        ? Number(intlShippingTotal) / intlDenominator
+      (originShipping != null || inboundShipping != null) && poTotalOrdered > 0
+        ? (Number(originShipping ?? 0) + Number(inboundShipping ?? 0)) / poTotalOrdered
         : null
 
     const grItems = (viewing?.inv_gr_items || []) as Array<{ qty_received?: number | null }>
@@ -796,6 +837,8 @@ export default function PurchaseGR() {
 
     return {
       unitPriceByProductId,
+      poTotalOrdered,
+      grTotalReceived,
       intlShippingPerPiece,
       domShippingPerPiece,
     }
@@ -1427,13 +1470,12 @@ export default function PurchaseGR() {
                   const poStatus = (gr.inv_po as any)?.status
                   const showEtaCountdown = !['partial', 'received', 'cancelled'].includes(gr.status) && !['partial', 'received', 'closed'].includes(poStatus || '')
                   const rowBg = groupIndex % 2 === 0 ? 'bg-blue-200' : 'bg-white'
-                  const poItems = ((gr.inv_po as any)?.inv_po_items || []) as Array<{ qty_received_total?: number | null }>
-                  const poTotalReceived = poItems.reduce((sum, item) => sum + (Number(item.qty_received_total) || 0), 0)
-                  const intlShippingTotal = (gr.inv_po as any)?.intl_shipping_cost_thb != null
-                    ? Number((gr.inv_po as any).intl_shipping_cost_thb)
-                    : null
-                  const intlShippingPerPiece = intlShippingTotal != null && poTotalReceived > 0
-                    ? intlShippingTotal / poTotalReceived
+                  const poTotalOrdered = (gr.inv_po?.inv_po_items ?? []).reduce((sum, item) => sum + Number(item.qty ?? 0), 0)
+                  const origin = gr.inv_po?.intl_shipping_cost_thb
+                  const inbound = gr.inv_po?.inbound_freight_thb
+                  const intlShippingTotal = origin != null || inbound != null ? Number(origin ?? 0) + Number(inbound ?? 0) : null
+                  const intlShippingPerPiece = intlShippingTotal != null && poTotalOrdered > 0
+                    ? intlShippingTotal / poTotalOrdered
                     : null
                   const thaiShippingTotal = gr.dom_shipping_cost != null ? Number(gr.dom_shipping_cost) : null
                   const thaiShippingPerPiece = gr.dom_cost_per_piece != null ? Number(gr.dom_cost_per_piece) : null
@@ -1996,6 +2038,25 @@ export default function PurchaseGR() {
             </div>
           )}
 
+          {selectedPO && (
+            <div className="space-y-3 rounded-lg border p-3">
+              <div className="grid gap-3 sm:grid-cols-3">
+                {([[FREIGHT_LABELS.origin, selectedPO.intl_shipping_cost_thb], [FREIGHT_LABELS.inbound, selectedPO.inbound_freight_thb]] as const).map(([label, amount]) => (
+                  <div key={label} className="rounded-lg bg-blue-50 p-3 text-sm">
+                    <div className="text-xs text-blue-700">{label}</div>
+                    <div className="font-semibold">{freightEstimate(amount, (selectedPO.inv_po_items ?? []).reduce((sum, item) => sum + Number(item.qty), 0))}</div>
+                  </div>
+                ))}
+                <div className="rounded-lg bg-blue-50 p-3 text-sm">
+                  <div className="text-xs text-blue-700">{FREIGHT_LABELS.domestic}</div>
+                  <div className="font-semibold">{freightEstimate(domCost === '' ? null : Number(domCost), totalReceived)}</div>
+                </div>
+              </div>
+              {canSeeFinancial && <button type="button" disabled={freightLoading || saving} onClick={() => { void openFreightEditor(selectedPO.id) }}
+                className="rounded-lg border px-3 py-2 text-sm font-semibold text-blue-700 disabled:opacity-50">แก้ไขค่าขนส่งของ PO</button>}
+            </div>
+          )}
+
           {canEnterGrShipping && (
             <div className="border rounded-lg">
               <button
@@ -2151,25 +2212,23 @@ export default function PurchaseGR() {
                 )}
               </div>
               {(
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
-                  <div className="bg-blue-50 rounded-lg p-3">
-                    <div className="text-blue-600 text-xs">ค่าขนส่งต่างประเทศ/ชิ้น</div>
-                    <div className="font-medium text-blue-900">
-                      {formatTotalPerPiece(
-                        (viewing as any).inv_po?.intl_shipping_cost_thb != null ? Number((viewing as any).inv_po.intl_shipping_cost_thb) : null,
-                        detailCostMeta.intlShippingPerPiece
-                      )}
-                    </div>
+                <div className="space-y-2">
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
+                    {([
+                      [FREIGHT_LABELS.origin, viewing.inv_po?.intl_shipping_cost_thb, detailCostMeta.poTotalOrdered],
+                      [FREIGHT_LABELS.inbound, viewing.inv_po?.inbound_freight_thb, detailCostMeta.poTotalOrdered],
+                      [FREIGHT_LABELS.domestic, viewing.dom_shipping_cost, detailCostMeta.grTotalReceived],
+                    ] as const).map(([label, amount, quantity]) => (
+                      <div key={label} className="bg-blue-50 rounded-lg p-3">
+                        <div className="text-blue-600 text-xs">{label}</div>
+                        <div className="font-medium text-blue-900">{freightEstimate(amount, quantity)}</div>
+                      </div>
+                    ))}
                   </div>
-                  <div className="bg-blue-50 rounded-lg p-3">
-                    <div className="text-blue-600 text-xs">ค่าขนส่งในประเทศ/ชิ้น</div>
-                    <div className="font-medium text-blue-900">
-                      {formatTotalPerPiece(
-                        viewing.dom_shipping_cost != null ? Number(viewing.dom_shipping_cost) : null,
-                        detailCostMeta.domShippingPerPiece
-                      )}
-                    </div>
-                  </div>
+                  {canSeeFinancial && viewing.po_id && ['partial', 'received'].includes(viewing.status) && (
+                    <button type="button" disabled={freightLoading} onClick={() => { if (viewing.po_id) void openFreightEditor(viewing.po_id, viewing) }}
+                      className="rounded-lg border px-3 py-2 text-sm font-semibold text-blue-700 disabled:opacity-50">แก้ไขค่าขนส่ง</button>
+                  )}
                 </div>
               )}
 
@@ -2407,6 +2466,10 @@ export default function PurchaseGR() {
           ) : null}
         </div>
       </Modal>
+
+      {freightEditor && <PurchaseFreightModal po={freightEditor.po} gr={freightEditor.gr}
+        canReview={user?.role === 'account' || user?.role === 'superadmin'} onClose={() => setFreightEditor(null)}
+        onSaved={() => { void refreshAfterFreight() }} />}
 
       <Modal open={cancelOpen && !!viewing} onClose={() => { if (!cancelSaving) setCancelOpen(false) }}
         showCloseButton={!cancelSaving} ariaLabelledby="cancel-gr-title" contentClassName="max-w-md">

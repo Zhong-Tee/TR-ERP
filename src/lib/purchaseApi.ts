@@ -306,7 +306,7 @@ export async function loadPOList(filters: POListFilters = {}, includeCost = fals
     .from('inv_po')
     .select(includeCost
       ? '*, inv_pr(pr_no, pr_type), inv_po_items(id, qty, unit_price)'
-      : 'id, po_no, pr_id, status, supplier_id, supplier_name, created_by, ordered_by, ordered_at, expected_arrival_date, note, intl_shipping_method, intl_shipping_cost, intl_shipping_cost_thb, intl_shipping_currency, intl_exchange_rate, intl_shipping_weight, intl_shipping_cbm, created_at, updated_at, inv_pr(pr_no, pr_type), inv_po_items(id, qty)')
+      : 'id, po_no, pr_id, status, supplier_id, supplier_name, created_by, ordered_by, ordered_at, expected_arrival_date, note, intl_shipping_method, intl_shipping_cost, intl_shipping_cost_thb, inbound_freight_thb, intl_shipping_currency, intl_exchange_rate, intl_shipping_weight, intl_shipping_cbm, created_at, updated_at, inv_pr(pr_no, pr_type), inv_po_items(id, qty)')
     .order('created_at', { ascending: false })
 
   if (filters.status === 'active') {
@@ -340,7 +340,7 @@ export async function loadPODetail(poId: string, includeCost = false) {
         pr_products(id, product_code, product_name, product_name_cn, seller_name, product_category, unit_name)
       )
     ` : `
-      id, po_no, pr_id, status, supplier_id, supplier_name, created_by, ordered_by, ordered_at, expected_arrival_date, note, intl_shipping_method, intl_shipping_cost, intl_shipping_cost_thb, intl_shipping_currency, intl_exchange_rate, intl_shipping_weight, intl_shipping_cbm, created_at, updated_at,
+      id, po_no, pr_id, status, supplier_id, supplier_name, created_by, ordered_by, ordered_at, expected_arrival_date, note, intl_shipping_method, intl_shipping_cost, intl_shipping_cost_thb, inbound_freight_thb, intl_shipping_currency, intl_exchange_rate, intl_shipping_weight, intl_shipping_cbm, created_at, updated_at,
       inv_pr(pr_no, note),
       inv_po_items(id, po_id, product_id, qty, unit, note, qty_received_total, resolution_type, resolution_qty, resolution_note, resolved_at, resolved_by, created_at,
         pr_products(id, product_code, product_name, product_name_cn, seller_name, product_category, unit_name))
@@ -388,26 +388,46 @@ export async function markPOOrdered(poId: string, userId: string) {
   if (error) throw error
 }
 
-export async function updatePOShipping(poId: string, shipping: {
-  intl_shipping_method?: string
-  intl_shipping_weight?: number
-  intl_shipping_cbm?: number
-  intl_shipping_cost?: number
-  intl_shipping_currency?: string
-  intl_exchange_rate?: number
-  intl_shipping_cost_thb?: number
-  grand_total?: number
-}) {
-  const { error } = await supabase
-    .from('inv_po')
-    .update(shipping)
-    .eq('id', poId)
-  if (error) throw error
+export type PurchaseFreightChanges = {
+  origin?: { amount: number | null; currency: string; rate: number | null; method: string }
+  inbound?: number | null
+  domestic?: number | null
 }
 
-export async function recalcPOLandedCost(poId: string) {
-  const { error } = await supabase.rpc('rpc_recalc_po_landed_cost', { p_po_id: poId })
+export type FreightLotChange = {
+  product_id: string
+  product_code: string
+  gr_no: string
+  issued_qty: number
+  issued_difference: number
+  requires_review: boolean
+}
+
+export async function savePurchaseFreight(input: {
+  poId: string; grId?: string; changes: PurchaseFreightChanges; reason: string; preview: boolean; expectedLots?: FreightLotChange[]
+}) {
+  const { data, error } = await supabase.rpc('rpc_save_purchase_freight', {
+    p_po_id: input.poId,
+    p_gr_id: input.grId ?? null,
+    p_changes: input.changes,
+    p_reason: input.reason,
+    p_review: Boolean(input.expectedLots),
+    p_preview: input.preview,
+    p_expected_lots: input.expectedLots ?? null,
+  })
   if (error) throw error
+  return data as { changed: boolean; lot_changes: FreightLotChange[] }
+}
+
+export async function loadPurchaseFreightChanges(poId: string) {
+  const { data, error } = await supabase.from('inv_freight_changes')
+    .select('id,gr_id,changed_at,reason,before_values,after_values,lot_changes')
+    .eq('po_id', poId).order('changed_at', { ascending: false })
+  if (error) throw error
+  return (data ?? []) as Array<{
+    id: string; gr_id: string | null; changed_at: string; reason: string; before_values: Record<string, number | null>;
+    after_values: Record<string, number | null>; lot_changes: FreightLotChange[]
+  }>
 }
 
 export async function updatePO(input: {
@@ -567,8 +587,8 @@ export async function loadGRList(filters: GRListFilters = {}, includeCost = fals
   let q = supabase
     .from('inv_gr')
     .select(includeCost
-      ? '*, inv_po(po_no, tracking_number, shipment_entries, status, expected_arrival_date, intl_shipping_cost_thb, inv_pr(pr_type), inv_po_items(resolution_type, qty_received_total)), inv_gr_items(id, qty_ordered, qty_received)'
-      : 'id, gr_no, po_id, status, received_by, received_at, dom_shipping_company, dom_shipping_cost, dom_cost_per_piece, note, shortage_note, created_at, updated_at, inv_po(po_no, tracking_number, shipment_entries, status, expected_arrival_date, intl_shipping_cost_thb, inv_pr(pr_type), inv_po_items(resolution_type, qty_received_total)), inv_gr_items(id, qty_ordered, qty_received)')
+      ? '*, inv_po(po_no, tracking_number, shipment_entries, status, expected_arrival_date, intl_shipping_cost_thb, inbound_freight_thb, inv_pr(pr_type), inv_po_items(resolution_type, qty, qty_received_total)), inv_gr_items(id, qty_ordered, qty_received)'
+      : 'id, gr_no, po_id, status, received_by, received_at, dom_shipping_company, dom_shipping_cost, dom_cost_per_piece, note, shortage_note, created_at, updated_at, inv_po(po_no, tracking_number, shipment_entries, status, expected_arrival_date, intl_shipping_cost_thb, inbound_freight_thb, inv_pr(pr_type), inv_po_items(resolution_type, qty, qty_received_total)), inv_gr_items(id, qty_ordered, qty_received)')
     .order('created_at', { ascending: false })
 
   if (filters.status && filters.status !== 'all') {
@@ -602,6 +622,7 @@ export async function loadGRDetail(grId: string, includeCost = false) {
         note,
         expected_arrival_date,
         intl_shipping_cost_thb,
+        inbound_freight_thb,
         inv_pr(pr_no, note),
         inv_po_items(product_id, qty, qty_received_total, unit_price)
       ),
@@ -612,7 +633,7 @@ export async function loadGRDetail(grId: string, includeCost = false) {
       )
     ` : `
       id, gr_no, po_id, status, received_by, received_at, cancelled_at, cancellation_reason, cancelled_with_po, dom_shipping_company, dom_shipping_cost, dom_cost_per_piece, note, shortage_note, created_at, updated_at,
-      inv_po(po_no, status, tracking_number, shipment_entries, note, expected_arrival_date, intl_shipping_cost_thb, inv_pr(pr_no, note), inv_po_items(product_id, qty, qty_received_total)),
+      inv_po(po_no, status, tracking_number, shipment_entries, note, expected_arrival_date, intl_shipping_cost_thb, inbound_freight_thb, inv_pr(pr_no, note), inv_po_items(product_id, qty, qty_received_total)),
       inv_gr_items(id, gr_id, product_id, qty_ordered, qty_received, shortage_note, created_at,
         pr_products(id, product_code, product_name, product_name_cn, seller_name, unit_name), inv_gr_item_images(*))
     `)

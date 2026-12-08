@@ -16,13 +16,11 @@ import {
   markPOOrdered,
   updatePO,
   updatePONonFinancial,
-  updatePOShipping,
   loadSellers,
   loadLatestPurchasePrices,
   type LatestPurchasePrice,
   loadUserDisplayNames,
   loadGRsForPO,
-  recalcPOLandedCost,
   correctPOUnitCosts,
   loadPOCostCorrectionHistory,
   type POCostCorrectionResult,
@@ -30,6 +28,7 @@ import {
 } from '../lib/purchaseApi'
 import { getPublicUrl } from '../lib/qcApi'
 import ZoomImage from '../components/ui/ZoomImage'
+import PurchaseFreightModal, { FREIGHT_LABELS } from '../components/purchase/PurchaseFreightModal'
 
 const STATUS_MAP: Record<string, { label: string; color: string }> = {
   open: { label: 'เปิด', color: 'bg-blue-100 text-blue-800' },
@@ -94,15 +93,7 @@ export default function PurchasePO() {
   const [detailLoading, setDetailLoading] = useState(false)
 
   // shipping modal
-  const [shippingOpen, setShippingOpen] = useState(false)
   const [shippingPO, setShippingPO] = useState<InventoryPO | null>(null)
-  const [shippingForm, setShippingForm] = useState({
-    method: '',
-    cost: '',
-    currency: 'CNY',
-    exchangeRate: '',
-  })
-  const [shippingSaving, setShippingSaving] = useState(false)
 
   const [userMap, setUserMap] = useState<Record<string, string>>({})
   const [updating, setUpdating] = useState<string | null>(null)
@@ -422,49 +413,16 @@ export default function PurchasePO() {
     }
   }
 
-  function openShipping(po: InventoryPO) {
-    setShippingPO(po)
-    setShippingForm({
-      method: po.intl_shipping_method || '',
-      cost: po.intl_shipping_cost ? String(po.intl_shipping_cost) : '',
-      currency: po.intl_shipping_currency || 'CNY',
-      exchangeRate: po.intl_exchange_rate ? String(po.intl_exchange_rate) : '',
-    })
-    setShippingOpen(true)
-  }
-
-  const shippingCostTHB = useMemo(() => {
-    const cost = Number(shippingForm.cost) || 0
-    const rate = Number(shippingForm.exchangeRate) || 0
-    return cost * rate
-  }, [shippingForm.cost, shippingForm.exchangeRate])
-
-  async function handleSaveShipping() {
-    if (!shippingPO) return
-    setShippingSaving(true)
-    try {
-      const costThb = shippingCostTHB
-      const total = Number(shippingPO.total_amount || 0)
-      await updatePOShipping(shippingPO.id, {
-        intl_shipping_method: shippingForm.method || undefined,
-        intl_shipping_cost: shippingForm.cost ? Number(shippingForm.cost) : undefined,
-        intl_shipping_currency: shippingForm.currency,
-        intl_exchange_rate: shippingForm.exchangeRate ? Number(shippingForm.exchangeRate) : undefined,
-        intl_shipping_cost_thb: costThb || undefined,
-        grand_total: (total + costThb) > 0 ? total + costThb : undefined,
-      })
-      await recalcPOLandedCost(shippingPO.id)
-      setShippingOpen(false)
-      if (viewing && viewing.id === shippingPO.id) {
-        const detail = await loadPODetail(shippingPO.id, canSeeFinancial)
-        setViewing(detail)
+  async function refreshAfterFreight() {
+    setShippingPO(null)
+    if (viewing && viewing.id === shippingPO?.id) {
+      try {
+        setViewing(await loadPODetail(viewing.id, canSeeFinancial))
+      } catch {
+        setViewing(null)
       }
-      await loadAll()
-    } catch (e: any) {
-      showMessage({ title: 'เกิดข้อผิดพลาด', message: 'บันทึกไม่สำเร็จ: ' + (e?.message || e) })
-    } finally {
-      setShippingSaving(false)
     }
+    await loadAll()
   }
 
   function openResolveModal(po: InventoryPO) {
@@ -781,11 +739,12 @@ export default function PurchasePO() {
                   const items = (po.inv_po_items || []) as any[]
                   const itemCount = items.length
                   const totalQty = items.reduce((s: number, i: any) => s + (Number(i.qty) || 0), 0)
-                  const shippingThb = po.intl_shipping_cost_thb != null
+                  const originThb = po.intl_shipping_cost_thb != null
                     ? Number(po.intl_shipping_cost_thb)
                     : po.intl_shipping_cost != null && po.intl_exchange_rate != null
                       ? Number(po.intl_shipping_cost) * Number(po.intl_exchange_rate)
                       : null
+                  const shippingThb = originThb != null || po.inbound_freight_thb != null ? (originThb ?? 0) + Number(po.inbound_freight_thb ?? 0) : null
                   const shippingPerPiece = shippingThb != null && totalQty > 0 ? shippingThb / totalQty : null
                   const hasLinePrices = items.length > 0 && items.every((i: any) => i.unit_price != null)
                   const merchFromLines = hasLinePrices
@@ -854,7 +813,7 @@ export default function PurchasePO() {
                               </button>
                               {canSeeFinancial && (
                                 <button
-                                  onClick={() => openShipping(po)}
+                                  onClick={() => setShippingPO(po)}
                                   className="px-4 py-2 bg-purple-50 text-purple-700 rounded-lg hover:bg-purple-100 text-sm font-semibold transition-colors"
                                 >
                                   ค่าขนส่ง
@@ -869,12 +828,12 @@ export default function PurchasePO() {
                               </button>
                             </>
                           )}
-                          {canSeeFinancial && (po.status === 'ordered' || po.status === 'received') && po.intl_shipping_cost == null && (
+                          {canSeeFinancial && ['ordered', 'partial', 'received', 'closed'].includes(po.status) && (
                             <button
-                              onClick={() => openShipping(po)}
+                              onClick={() => setShippingPO(po)}
                               className="px-4 py-2 bg-purple-50 text-purple-700 rounded-lg hover:bg-purple-100 text-sm font-semibold transition-colors"
                             >
-                              + ค่าขนส่ง
+                              ค่าขนส่ง
                             </button>
                           )}
                         </div>
@@ -1229,8 +1188,14 @@ export default function PurchasePO() {
                 )}
                 {viewing.intl_shipping_cost_thb != null && (
                   <div className="bg-purple-50 rounded-lg p-3">
-                    <div className="text-purple-600 text-xs">ค่าขนส่งต่างประเทศ</div>
+                    <div className="text-purple-600 text-xs">{FREIGHT_LABELS.origin}</div>
                     <div className="font-medium text-purple-800">{Number(viewing.intl_shipping_cost_thb).toLocaleString(undefined, { minimumFractionDigits: 2 })} บาท</div>
+                  </div>
+                )}
+                {viewing.inbound_freight_thb != null && (
+                  <div className="bg-purple-50 rounded-lg p-3">
+                    <div className="text-purple-600 text-xs">{FREIGHT_LABELS.inbound}</div>
+                    <div className="font-medium text-purple-800">{Number(viewing.inbound_freight_thb).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท</div>
                   </div>
                 )}
                 {canSeeFinancial && (
@@ -1238,20 +1203,14 @@ export default function PurchasePO() {
                     <div className="text-emerald-600 text-xs">ยอดรวมทั้งหมด</div>
                     <div className="font-bold text-emerald-800 tabular-nums">
                       {(() => {
-                        const shipThb =
+                        const originThb =
                           viewing.intl_shipping_cost_thb != null
                             ? Number(viewing.intl_shipping_cost_thb)
                             : viewing.intl_shipping_cost != null && viewing.intl_exchange_rate != null
                               ? Number(viewing.intl_shipping_cost) * Number(viewing.intl_exchange_rate)
                               : null
-                        const grand =
-                          viewing.total_amount != null
-                            ? shipThb != null
-                              ? Number(viewing.total_amount) + shipThb
-                              : viewing.grand_total != null
-                                ? Number(viewing.grand_total)
-                                : Number(viewing.total_amount)
-                            : null
+                        const grand = viewing.grand_total != null ? Number(viewing.grand_total)
+                          : viewing.total_amount != null ? Number(viewing.total_amount) + (originThb ?? 0) + Number(viewing.inbound_freight_thb ?? 0) : null
                         return grand != null ? `${grand.toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท` : '-'
                       })()}
                     </div>
@@ -1262,7 +1221,7 @@ export default function PurchasePO() {
               {/* shipping details */}
               {viewing.intl_shipping_method && (
                 <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-sm">
-                  <div className="font-semibold text-purple-800 mb-1">ค่าขนส่งต่างประเทศ</div>
+                  <div className="font-semibold text-purple-800 mb-1">{FREIGHT_LABELS.origin}</div>
                   <div className="grid grid-cols-2 md:grid-cols-3 gap-2 text-xs">
                     <div>วิธี: {SHIPPING_METHODS.find((m) => m.value === viewing.intl_shipping_method)?.label || viewing.intl_shipping_method}</div>
                     {viewing.intl_shipping_cost && <div>ค่าขนส่ง: {Number(viewing.intl_shipping_cost).toLocaleString()} {viewing.intl_shipping_currency}</div>}
@@ -1513,79 +1472,8 @@ export default function PurchasePO() {
         </div>
       </Modal>
 
-      {/* ── Shipping Cost Modal ── */}
-      <Modal open={shippingOpen} onClose={() => setShippingOpen(false)} contentClassName="max-w-lg">
-        <div className="p-6 space-y-4">
-          <h2 className="text-lg font-bold text-gray-900">ค่าขนส่งต่างประเทศ</h2>
-          {shippingPO && (
-            <p className="text-sm text-gray-500">PO: <span className="font-semibold">{shippingPO.po_no}</span></p>
-          )}
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">วิธีขนส่ง</label>
-              <select
-                value={shippingForm.method}
-                onChange={(e) => setShippingForm((f) => ({ ...f, method: e.target.value }))}
-                className="w-full px-3 py-2 border rounded-lg text-sm bg-white"
-              >
-                <option value="">-- เลือก --</option>
-                {SHIPPING_METHODS.map((m) => (
-                  <option key={m.value} value={m.value}>{m.label}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">สกุลเงิน</label>
-              <select
-                value={shippingForm.currency}
-                onChange={(e) => setShippingForm((f) => ({ ...f, currency: e.target.value }))}
-                className="w-full px-3 py-2 border rounded-lg text-sm bg-white"
-              >
-                <option value="CNY">CNY (หยวน)</option>
-                <option value="USD">USD (ดอลลาร์)</option>
-                <option value="EUR">EUR (ยูโร)</option>
-                <option value="JPY">JPY (เยน)</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">ค่าขนส่ง ({shippingForm.currency})</label>
-              <input
-                type="number"
-                min={0}
-                step={0.01}
-                value={shippingForm.cost}
-                onChange={(e) => setShippingForm((f) => ({ ...f, cost: e.target.value }))}
-                className="w-full px-3 py-2 border rounded-lg text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">อัตราแลกเปลี่ยน (→ บาท)</label>
-              <input
-                type="number"
-                min={0}
-                step={0.0001}
-                value={shippingForm.exchangeRate}
-                onChange={(e) => setShippingForm((f) => ({ ...f, exchangeRate: e.target.value }))}
-                className="w-full px-3 py-2 border rounded-lg text-sm"
-              />
-            </div>
-          </div>
-
-          {shippingCostTHB > 0 && (
-            <div className="bg-purple-50 rounded-lg p-3 text-sm">
-              <span className="text-purple-600">ค่าขนส่งเป็นบาท:</span>{' '}
-              <span className="font-bold text-purple-800">{shippingCostTHB.toLocaleString(undefined, { minimumFractionDigits: 2 })} บาท</span>
-            </div>
-          )}
-
-          <div className="flex justify-end gap-3 pt-2 border-t">
-            <button onClick={handleSaveShipping} disabled={shippingSaving} className="px-4 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700 disabled:opacity-50 text-sm font-semibold">
-              {shippingSaving ? 'กำลังบันทึก...' : 'บันทึก'}
-            </button>
-          </div>
-        </div>
-      </Modal>
+      {shippingPO && <PurchaseFreightModal po={shippingPO} canReview={user?.role === 'account' || user?.role === 'superadmin'}
+        onClose={() => setShippingPO(null)} onSaved={() => { void refreshAfterFreight() }} />}
 
       {resolveOpen && resolvePO && <ReceivingCaseForm po={resolvePO} onClose={() => setResolveOpen(false)} onSaved={() => { setViewing(null); void loadAll(); showMessage({ title: 'บันทึกแล้ว', message: 'ติดตามคำขอได้ที่เมนู ติดตามยอดค้างรับ' }) }} />}
       {/* ── Edit PO Modal ── */}

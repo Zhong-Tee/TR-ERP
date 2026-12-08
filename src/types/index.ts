@@ -414,6 +414,7 @@ export interface InventoryPO {
   intl_shipping_currency?: string | null
   intl_exchange_rate?: number | null
   intl_shipping_cost_thb?: number | null
+  inbound_freight_thb?: number | null
   total_amount?: number | null
   grand_total?: number | null
   expected_arrival_date?: string | null
@@ -482,6 +483,7 @@ export interface InventoryGR {
     status?: string | null
     expected_arrival_date?: string | null
     intl_shipping_cost_thb?: number | null
+    inbound_freight_thb?: number | null
     inv_po_items?: Array<{
       product_id?: string | null
       qty?: number | null
