@@ -596,6 +596,7 @@ export async function loadGRDetail(grId: string, includeCost = false) {
       *,
       inv_po(
         po_no,
+        status,
         tracking_number,
         shipment_entries,
         note,
@@ -610,8 +611,8 @@ export async function loadGRDetail(grId: string, includeCost = false) {
         inv_gr_item_images(*)
       )
     ` : `
-      id, gr_no, po_id, status, received_by, received_at, dom_shipping_company, dom_shipping_cost, dom_cost_per_piece, note, shortage_note, created_at, updated_at,
-      inv_po(po_no, tracking_number, shipment_entries, note, expected_arrival_date, intl_shipping_cost_thb, inv_pr(pr_no, note), inv_po_items(product_id, qty, qty_received_total)),
+      id, gr_no, po_id, status, received_by, received_at, cancelled_at, cancellation_reason, cancelled_with_po, dom_shipping_company, dom_shipping_cost, dom_cost_per_piece, note, shortage_note, created_at, updated_at,
+      inv_po(po_no, status, tracking_number, shipment_entries, note, expected_arrival_date, intl_shipping_cost_thb, inv_pr(pr_no, note), inv_po_items(product_id, qty, qty_received_total)),
       inv_gr_items(id, gr_id, product_id, qty_ordered, qty_received, shortage_note, created_at,
         pr_products(id, product_code, product_name, product_name_cn, seller_name, unit_name), inv_gr_item_images(*))
     `)
@@ -619,6 +620,15 @@ export async function loadGRDetail(grId: string, includeCost = false) {
     .single()
   if (error) throw error
   return data as unknown as InventoryGR
+}
+
+export async function cancelGoodsReceipt(grId: string, cancelPO: boolean, reason: string) {
+  const { error } = await supabase.rpc('rpc_cancel_goods_receipt', {
+    p_gr_id: grId,
+    p_cancel_po: cancelPO,
+    p_reason: reason,
+  })
+  if (error) throw error
 }
 
 export interface ReceiveGRInput {
@@ -955,6 +965,7 @@ export async function loadPOsForGR(): Promise<{ newPOs: InventoryPO[]; partialPO
     .from('inv_gr')
     .select('po_id')
     .not('po_id', 'is', null)
+    .or('status.neq.cancelled,status.is.null')
   if (grErr) throw grErr
 
   const usedPoIds = new Set((allGRs || []).map((g: any) => g.po_id))

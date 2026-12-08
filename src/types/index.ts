@@ -460,6 +460,9 @@ export interface InventoryGR {
   gr_no: string
   po_id?: string | null
   status: string
+  cancelled_at?: string | null
+  cancellation_reason?: string | null
+  cancelled_with_po?: boolean
   received_by?: string | null
   received_at?: string | null
   dom_shipping_company?: string | null

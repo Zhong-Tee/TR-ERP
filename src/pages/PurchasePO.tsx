@@ -37,6 +37,7 @@ const STATUS_MAP: Record<string, { label: string; color: string }> = {
   partial: { label: 'รับบางส่วน', color: 'bg-yellow-100 text-yellow-800' },
   received: { label: 'รับครบ', color: 'bg-green-100 text-green-800' },
   closed: { label: 'ปิด', color: 'bg-gray-200 text-gray-700' },
+  cancelled: { label: 'ยกเลิก', color: 'bg-red-100 text-red-800' },
 }
 
 const SHIPPING_METHODS = [
@@ -636,6 +637,7 @@ export default function PurchasePO() {
     { key: 'partial', label: 'รับบางส่วน' },
     { key: 'received', label: 'รับครบ' },
     { key: 'closed', label: 'ปิดแล้ว' },
+    { key: 'cancelled', label: 'ยกเลิก' },
   ]
 
   return (
@@ -1383,6 +1385,7 @@ export default function PurchasePO() {
                   <div className="divide-y">
                     {grHistory.map((gr) => {
                       const grItems = (gr as any).inv_gr_items || []
+                      const receiptStatus = gr.status === 'cancelled' ? STATUS_MAP.cancelled : gr.status === 'partial' ? STATUS_MAP.partial : STATUS_MAP.received
                       const grTotalRecv = grItems.reduce((s: number, i: any) => s + (Number(i.qty_received) || 0), 0)
                       const grTotalOrd = grItems.reduce((s: number, i: any) => s + (Number(i.qty_ordered) || 0), 0)
                       return (
@@ -1398,9 +1401,9 @@ export default function PurchasePO() {
                               รับ {grTotalRecv.toLocaleString()}/{grTotalOrd.toLocaleString()} ชิ้น
                             </span>
                             <span className={`inline-block px-2 py-0.5 rounded-full text-xs font-semibold ${
-                              gr.status === 'partial' ? 'bg-orange-100 text-orange-800' : 'bg-green-100 text-green-800'
+                              receiptStatus.color
                             }`}>
-                              {gr.status === 'partial' ? 'บางส่วน' : 'ครบ'}
+                              {receiptStatus.label}
                             </span>
                           </div>
                         </div>

@@ -12,6 +12,7 @@ import type { InventoryGR, InventoryPO, POShipmentEntry } from '../types'
 import {
   loadGRList,
   loadGRDetail,
+  cancelGoodsReceipt,
   loadPOsForGR,
   loadPOItemsForGR,
   receiveGR,
@@ -27,6 +28,7 @@ const STATUS_MAP: Record<string, { label: string; color: string }> = {
   pending: { label: 'รอรับ', color: 'bg-yellow-100 text-yellow-800' },
   partial: { label: 'รับบางส่วน', color: 'bg-orange-100 text-orange-800' },
   received: { label: 'รับครบ', color: 'bg-green-100 text-green-800' },
+  cancelled: { label: 'ยกเลิก', color: 'bg-red-100 text-red-800' },
 }
 
 const CLOSED_PO_RESOLUTION_MAP: Record<string, { label: string; color: string }> = {
@@ -39,6 +41,7 @@ const CLOSED_PO_RESOLUTION_MAP: Record<string, { label: string; color: string }>
 const FINANCIAL_VISIBLE_ROLES = ['superadmin', 'admin', 'account']
 
 function getGRDisplayStatus(gr: InventoryGR) {
+  if (gr.status === 'cancelled') return STATUS_MAP.cancelled
   const poStatus = (gr.inv_po as any)?.status
   const poItems = ((gr.inv_po as any)?.inv_po_items || []) as Array<{ resolution_type?: string | null }>
   if (poStatus === 'closed') {
@@ -182,6 +185,8 @@ export default function PurchaseGR() {
   const { user } = useAuthContext()
   const { showMessage, showConfirm, MessageModal, ConfirmModal } = useWmsModal({ showCancelButton: false })
   const canSeeFinancial = FINANCIAL_VISIBLE_ROLES.includes(user?.role || '')
+  const canCancelPO = canSeeFinancial || user?.role === 'manager'
+  const canCancelGR = canCancelPO || user?.role === 'store'
   const canSeeShipping = Boolean(user)
   /** role มือถือที่รับสินค้า (picker/manager/auditor) ให้กรอกค่าขนส่งในประเทศตอน GR ได้ด้วย */
   const canEnterGrShipping = canSeeFinancial || ['picker', 'manager', 'auditor'].includes(user?.role || '')
@@ -218,6 +223,11 @@ export default function PurchaseGR() {
 
   const [viewing, setViewing] = useState<InventoryGR | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
+  const [cancelOpen, setCancelOpen] = useState(false)
+  const [cancelPO, setCancelPO] = useState(false)
+  const [cancelReason, setCancelReason] = useState('')
+  const [cancelError, setCancelError] = useState('')
+  const [cancelSaving, setCancelSaving] = useState(false)
   const posCacheRef = useRef<{ newPOs: InventoryPO[]; partialPOs: InventoryPO[] } | null>(null)
   const receiveItemsRef = useRef<ReceiveItem[]>([])
   const pendingImageSelectionRef = useRef<PendingImageSelection | null>(null)
@@ -698,10 +708,35 @@ export default function PurchaseGR() {
     }
   }
 
+  async function handleCancelGR(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!viewing || cancelSaving) return
+    if (!cancelReason.trim()) {
+      setCancelError('กรุณาระบุเหตุผลการยกเลิก')
+      return
+    }
+
+    setCancelSaving(true)
+    setCancelError('')
+    try {
+      await cancelGoodsReceipt(viewing.id, cancelPO, cancelReason.trim())
+      setCancelOpen(false)
+      setViewing(null)
+      await loadAll(true)
+      showMessage({ title: cancelPO ? 'ยกเลิก GR และ PO แล้ว' : 'ยกเลิก GR แล้ว', message: 'ย้อนยอดสต็อกจากใบรับเรียบร้อย' })
+    } catch (error) {
+      const message = error && typeof error === 'object' && 'message' in error ? String(error.message) : 'ยกเลิกใบรับไม่สำเร็จ'
+      setCancelError(message)
+    } finally {
+      setCancelSaving(false)
+    }
+  }
+
   const statusTabs = [
     { key: 'all', label: 'ทั้งหมด' },
     { key: 'partial', label: 'รับบางส่วน' },
     { key: 'received', label: 'รับครบ' },
+    { key: 'cancelled', label: 'ยกเลิก' },
   ]
 
   const sortedNewPOs = useMemo(
@@ -1277,7 +1312,7 @@ export default function PurchaseGR() {
               const st = getGRDisplayStatus(gr)
               const eta = getEtaMeta(gr.inv_po?.expected_arrival_date)
               const poStatus = (gr.inv_po as any)?.status
-              const showEtaCountdown = !['partial', 'received'].includes(gr.status) && !['partial', 'received', 'closed'].includes(poStatus || '')
+              const showEtaCountdown = !['partial', 'received', 'cancelled'].includes(gr.status) && !['partial', 'received', 'closed'].includes(poStatus || '')
               const rowBg = embedDark
                 ? groupIndex % 2 === 0
                   ? 'bg-slate-800/90'
@@ -1390,7 +1425,7 @@ export default function PurchaseGR() {
                   const st = getGRDisplayStatus(gr)
                   const eta = getEtaMeta(gr.inv_po?.expected_arrival_date)
                   const poStatus = (gr.inv_po as any)?.status
-                  const showEtaCountdown = !['partial', 'received'].includes(gr.status) && !['partial', 'received', 'closed'].includes(poStatus || '')
+                  const showEtaCountdown = !['partial', 'received', 'cancelled'].includes(gr.status) && !['partial', 'received', 'closed'].includes(poStatus || '')
                   const rowBg = groupIndex % 2 === 0 ? 'bg-blue-200' : 'bg-white'
                   const poItems = ((gr.inv_po as any)?.inv_po_items || []) as Array<{ qty_received_total?: number | null }>
                   const poTotalReceived = poItems.reduce((sum, item) => sum + (Number(item.qty_received_total) || 0), 0)
@@ -2043,7 +2078,7 @@ export default function PurchaseGR() {
       </Modal>
 
       {/* ── Detail Modal ── */}
-      <Modal open={!!viewing} onClose={() => setViewing(null)} contentClassName="max-w-4xl">
+      <Modal open={!!viewing && !cancelOpen} onClose={() => setViewing(null)} contentClassName="max-w-4xl">
         <div className="p-6 space-y-5 text-gray-900">
           {detailLoading ? (
             <div className="flex justify-center py-12">
@@ -2354,9 +2389,52 @@ export default function PurchaseGR() {
                 </div>
               </div>
 
+              {viewing.status === 'cancelled' && viewing.cancelled_at && (
+                <div className="rounded-lg bg-red-50 p-3 text-sm text-red-800">
+                  <p className="font-semibold">{viewing.cancelled_with_po ? 'ยกเลิก GR และ PO' : 'ยกเลิก GR'} เมื่อ {new Date(viewing.cancelled_at).toLocaleString('th-TH')}</p>
+                  <p className="mt-1 whitespace-pre-wrap break-words">{viewing.cancellation_reason}</p>
+                </div>
+              )}
+              {canCancelGR && viewing.po_id && ['received', 'partial'].includes(viewing.status) && (
+                <div className="flex justify-end border-t pt-4">
+                  <button type="button" className="rounded-lg border border-red-300 px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-50"
+                    onClick={() => { setCancelPO(false); setCancelReason(''); setCancelError(''); setCancelOpen(true) }}>
+                    ยกเลิกใบรับสินค้า
+                  </button>
+                </div>
+              )}
             </>
           ) : null}
         </div>
+      </Modal>
+
+      <Modal open={cancelOpen && !!viewing} onClose={() => { if (!cancelSaving) setCancelOpen(false) }}
+        showCloseButton={!cancelSaving} ariaLabelledby="cancel-gr-title" contentClassName="max-w-md">
+        <form onSubmit={handleCancelGR} className="space-y-4 p-5 text-gray-900">
+          <h2 id="cancel-gr-title" className="pr-8 text-lg font-bold">ยกเลิกใบรับ {viewing?.gr_no}</h2>
+          <p className="text-sm text-gray-600">ระบบจะย้อนยอดและต้นทุนจากล็อตของใบรับนี้ หากมีการเบิกหรือตัดล็อตแล้ว จะยกเลิกไม่ได้</p>
+          <fieldset disabled={cancelSaving} className="space-y-3">
+            {canCancelPO && (
+              <label className="flex items-start gap-2 rounded-lg border p-3 text-sm">
+                <input type="checkbox" checked={cancelPO} onChange={(event) => setCancelPO(event.target.checked)} className="mt-0.5" />
+                <span>ยกเลิก PO {viewing?.inv_po?.po_no} ด้วย</span>
+              </label>
+            )}
+            <p className="text-sm text-gray-600">{cancelPO ? 'PO เดิมจะถูกยกเลิกและใช้รับสินค้าอีกไม่ได้' : 'ระบบจะคืนยอดรับให้ PO เดิม และปรับสถานะตามยอดที่ยังรับอยู่'}</p>
+            <label className="block text-sm font-semibold">
+              เหตุผลการยกเลิก
+              <textarea value={cancelReason} onChange={(event) => setCancelReason(event.target.value)}
+                maxLength={500} rows={3} className="mt-1 block w-full rounded-lg border px-3 py-2 font-normal" />
+            </label>
+          </fieldset>
+          {cancelError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{cancelError}</p>}
+          <div className="flex justify-end gap-2">
+            <button type="button" disabled={cancelSaving} onClick={() => setCancelOpen(false)} className="rounded-lg border px-4 py-2 text-sm">กลับ</button>
+            <button type="submit" disabled={cancelSaving} className="rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
+              {cancelSaving ? 'กำลังยกเลิก…' : cancelPO ? 'ยืนยันยกเลิก GR และ PO' : 'ยืนยันยกเลิก GR'}
+            </button>
+          </div>
+        </form>
       </Modal>
 
       <Modal open={!!pendingImageSelection} onClose={closePendingImageSelection} closeOnBackdropClick={false} contentClassName="max-w-lg">
