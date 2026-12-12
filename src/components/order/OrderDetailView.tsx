@@ -1,4 +1,4 @@
-import { calculateWithholding } from '../../lib/taxInvoice'
+import { calculateWithholding, hasTaxInvoiceRequest, isNoChargeClaim } from '../../lib/taxInvoice'
 import { isSelfPickupBill } from '../../lib/channelBehavior'
 import OrderStatusHistory from './OrderStatusHistory'
 import ShippingConversionPanel from './ShippingConversionPanel'
@@ -403,7 +403,8 @@ export default function OrderDetailView({
     supabase.from('ac_verified_slips').select('id').eq('order_id',order.id).or('is_deleted.is.null,is_deleted.eq.false').eq('validation_status','passed').limit(1).then(({data,error})=>{if(live)setTaxRequestLocked(!!error || !!data?.length)})
     return ()=>{live=false}
   },[order.id])
-  const canManageTaxRequest = !!user && hasAccess('orders-create') && !taxRequestLocked && !billing?.request_tax_invoice
+  const canManageTaxRequest = !!user && hasAccess('orders-create') && !taxRequestLocked &&
+    !hasTaxInvoiceRequest(billing) && !isNoChargeClaim(order)
   const taxRequestAlreadyConfirmed = billing?.account_confirmed_tax === true && billing?.tax_request_closed !== true
 
   function openTaxRequestForm() {
@@ -452,8 +453,9 @@ export default function OrderDetailView({
       }
 
       const latestBilling = (latestOrder.billing_details || {}) as TaxRequestBillingDetails
-      if (latestBilling.account_confirmed_tax === true && latestBilling.tax_request_closed !== true) {
-        throw new Error('ฝ่ายบัญชียืนยันใบกำกับภาษีรายการนี้แล้ว ไม่สามารถแก้ไขคำขอได้')
+      if (hasTaxInvoiceRequest(latestBilling)) {
+        setBillingOverride(latestBilling)
+        throw new Error('บิลนี้ส่งคำขอใบกำกับภาษีแล้ว ขอได้เพียงครั้งเดียว')
       }
 
       const latestItems = (latestItemsResult.data || []) as Array<{
@@ -502,7 +504,7 @@ export default function OrderDetailView({
       })
       window.dispatchEvent(new CustomEvent('sidebar-refresh-counts'))
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'บันทึกคำขอใบกำกับภาษีไม่สำเร็จ'
+      const message = (error as { message?: string } | null)?.message || 'บันทึกคำขอใบกำกับภาษีไม่สำเร็จ'
       setTaxRequestError(message)
     } finally {
       setTaxRequestSaving(false)
@@ -989,7 +991,7 @@ export default function OrderDetailView({
                   onClick={openTaxRequestForm}
                   className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700"
                 >
-                  {billing?.request_tax_invoice ? 'แก้ไขข้อมูลคำขอ' : '+ ขอใบกำกับภาษี'}
+                  + ขอใบกำกับภาษี
                 </button>
               )}
               {taxRequestAlreadyConfirmed && (

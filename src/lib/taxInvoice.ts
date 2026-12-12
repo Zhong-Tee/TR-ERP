@@ -16,6 +16,22 @@ export interface TaxAddress {
 }
 export const emptyTaxAddress = (): TaxAddress => ({ house_number: '', building: '', floor: '', room: '', moo: '', village: '', soi: '', road: '', sub_district: '', district: '', province: '', postal_code: '' })
 export const normalizeTaxId = (text: string) => text.replace(/[\s-]/g, '')
+export function hasTaxInvoiceRequest(details: {
+  request_tax_invoice?: boolean
+  tax_requested_at?: string | null
+  tax_request_closed?: boolean
+  account_confirmed_tax?: boolean
+  erp_tax_invoice_no?: string | null
+  tax_workflow?: { invoice?: { status?: string } }
+} | null | undefined) {
+  return Boolean(details?.request_tax_invoice || details?.tax_requested_at || details?.tax_request_closed ||
+    details?.account_confirmed_tax || details?.erp_tax_invoice_no || details?.tax_workflow?.invoice?.status)
+}
+
+export function isNoChargeClaim(order: { bill_no?: string | null; total_amount?: number | null } | null | undefined) {
+  return Boolean(order?.bill_no?.toUpperCase().startsWith('REQ') && Number(order.total_amount ?? 0) <= 0)
+}
+
 export function validTaxId(text: string) {
   const id = normalizeTaxId(text)
   if (!/^\d{13}$/.test(id) || /^0+$/.test(id)) return false

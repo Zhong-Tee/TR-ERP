@@ -199,6 +199,12 @@ export interface BillingDetails {
   withholding_document_no?: string | null
   withholding_issued_at?: string | null
   request_tax_invoice: boolean
+  tax_requested_at?: string | null
+  tax_requested_by?: string | null
+  tax_request_closed?: boolean
+  account_confirmed_tax?: boolean
+  erp_tax_invoice_no?: string | null
+  tax_workflow?: Partial<Record<'invoice' | 'withholding', { status?: string; reason?: string }>>
   request_cash_bill: boolean
   tax_customer_name: string | null
   tax_customer_address: string | null

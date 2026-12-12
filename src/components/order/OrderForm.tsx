@@ -1,4 +1,4 @@
-import { calculateWithholding, orderReceivable, taxInvoiceErrors, emptyTaxAddress } from '../../lib/taxInvoice'
+import { calculateWithholding, orderReceivable, taxInvoiceErrors, emptyTaxAddress, hasTaxInvoiceRequest, isNoChargeClaim } from '../../lib/taxInvoice'
 import TaxInvoiceFields, { type TaxInvoiceFieldsValue } from './TaxInvoiceFields'
 import { canCorrectMarketplaceItem, preserveUnflaggedMarketplaceFields } from '../../lib/marketplaceCorrections'
 import { resolveFieldEnabled } from '../../lib/productFieldRules'
@@ -808,6 +808,8 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
   const [showTaxInvoice, setShowTaxInvoice] = useState(false)
   const [withholdingRequested, setWithholdingRequested] = useState(false)
   const [taxRequestLocked, setTaxRequestLocked] = useState(false)
+  const taxInvoiceAlreadyRequested = hasTaxInvoiceRequest(order?.billing_details)
+  const noChargeClaim = isNoChargeClaim(order)
   useEffect(() => {
     let live = true
     setTaxRequestLocked(!!order)
@@ -2400,7 +2402,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
       return
     }
 
-    if (showTaxInvoice && !taxRequestLocked && !(order?.billing_details as Record<string,unknown> | null)?.account_confirmed_tax) {
+    if (showTaxInvoice && !taxRequestLocked && !taxInvoiceAlreadyRequested && !noChargeClaim) {
       const errors = taxInvoiceErrors(taxInvoiceData)
       if (errors.length) { setMessageModal({open:true,title:'ตรวจข้อมูลใบกำกับภาษี',message:errors.join('\n')}); setLoading(false); return }
     }
@@ -2560,7 +2562,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
       delete existingBillingDetails.original_customer_address
       const billingDetails = {
         ...existingBillingDetails,
-        request_tax_invoice: showTaxInvoice || withholdingRequested,
+        request_tax_invoice: !noChargeClaim && (showTaxInvoice || withholdingRequested),
         withholding_requested: withholdingRequested,
         request_cash_bill: false,
         tax_customer_name: showTaxInvoice ? taxInvoiceData.company_name : null,
@@ -2583,12 +2585,18 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
         mobile_phone: selfPickupForSave ? null : formData.mobile_phone?.trim() || null,
       }
 
-      if (order && (taxRequestLocked || existingBillingDetails.tax_workflow || existingBillingDetails.account_confirmed_tax)) {
-        const fields = ['request_tax_invoice','withholding_requested','tax_customer_name','tax_customer_address','tax_id','tax_branch','tax_address']
+      if (order && (taxRequestLocked || taxInvoiceAlreadyRequested || noChargeClaim)) {
+        const fields = ['request_tax_invoice','tax_customer_name','tax_customer_address','tax_id','tax_branch','tax_address']
+        if (taxRequestLocked || noChargeClaim || existingBillingDetails.tax_workflow || existingBillingDetails.account_confirmed_tax) {
+          fields.push('withholding_requested')
+        }
         for (const field of fields) {
           if (field in existingBillingDetails) (billingDetails as Record<string,unknown>)[field]=existingBillingDetails[field]
           else delete (billingDetails as Record<string,unknown>)[field]
         }
+      }
+      if (billingDetails.request_tax_invoice && !taxInvoiceAlreadyRequested) {
+        Object.assign(billingDetails, { tax_requested_at: new Date().toISOString(), tax_requested_by: user.id })
       }
 
       // บิลที่บันทึก "ข้อมูลครบ": ช่องทางใน CHANNELS_COMPLETE_TO_VERIFIED → สถานะ "ตรวจสอบแล้ว" โดยตรง
@@ -6833,17 +6841,17 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
               <div className="flex flex-nowrap items-center justify-start gap-2 self-end border-t pt-4 md:col-start-1 md:row-start-2">
           <button
             type="button"
-            disabled={formDisabled || taxRequestLocked || withholdingRequested}
-            onClick={() => { if (!taxRequestLocked && !withholdingRequested) setShowTaxInvoice(!showTaxInvoice) }}
+            disabled={formDisabled || taxRequestLocked || taxInvoiceAlreadyRequested || noChargeClaim || withholdingRequested}
+            onClick={() => setShowTaxInvoice(!showTaxInvoice)}
             className={`shrink-0 px-3 sm:px-6 py-2 text-xs sm:text-sm rounded-lg font-medium transition-colors ${
               showTaxInvoice
                 ? 'bg-blue-600 text-white'
                 : 'bg-blue-100 text-blue-600 hover:bg-blue-200'
             }`}
           >
-            ขอใบกำกับภาษี
+            {taxInvoiceAlreadyRequested ? 'ขอใบกำกับภาษีแล้ว' : 'ขอใบกำกับภาษี'}
           </button>
-          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={withholdingRequested} disabled={formDisabled || taxRequestLocked} onChange={e => { setWithholdingRequested(e.target.checked); if(e.target.checked) setShowTaxInvoice(true) }} />หัก ณ ที่จ่าย 3%</label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={withholdingRequested} disabled={formDisabled || taxRequestLocked || noChargeClaim || !!order?.billing_details?.tax_workflow || !!order?.billing_details?.account_confirmed_tax} onChange={e => { setWithholdingRequested(e.target.checked); if(e.target.checked) setShowTaxInvoice(true) }} />หัก ณ ที่จ่าย 3%</label>
           {taxRequestLocked && <span className="text-xs text-gray-600">ผ่าน EasySlip แล้ว เพิ่มคำขอใหม่ไม่ได้ · แก้คำขอที่ส่งกลับใน TAX</span>}
                 {!(nameLinesOnlyMode && order) && (
                   <>
@@ -7266,7 +7274,7 @@ const OrderForm = forwardRef<OrderFormRef, OrderFormProps>(function OrderForm(
           <div className="border-2 border-blue-200 rounded-lg p-4 bg-blue-50">
             <h4 className="font-semibold text-blue-800 mb-3">ข้อมูลสำหรับใบกำกับภาษี</h4>
             <div className="space-y-3">
-              <TaxInvoiceFields value={taxInvoiceData} disabled={formDisabled || taxRequestLocked || !!(order?.billing_details as Record<string, unknown> | null)?.tax_workflow || !!(order?.billing_details as Record<string, unknown> | null)?.account_confirmed_tax} onChange={next => setTaxInvoiceData(prev => ({ ...prev, ...next }))} />
+              <TaxInvoiceFields value={taxInvoiceData} disabled={formDisabled || taxRequestLocked || taxInvoiceAlreadyRequested || noChargeClaim} onChange={next => setTaxInvoiceData(prev => ({ ...prev, ...next }))} />
               <div>
                 <label className="block text-sm font-medium mb-1">รายการสินค้าในใบกำกับ</label>
                 <div className="border rounded-lg p-3 bg-gray-50">

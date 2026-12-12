@@ -51,7 +51,7 @@ await db.query(`INSERT INTO ac_verified_slips(order_id,is_deleted,validation_sta
 await denied(()=>db.query(`UPDATE or_orders SET billing_details=billing_details||'{"withholding_requested":true}' WHERE id=$1`,[ids[1]]),/EasySlip/)
 for(const id of [ids[1],ids[2]]) await action(id,'invoice','approve')
 const snapshot={customerName:identity.tax_customer_name,customerTaxId:identity.tax_id,customerAddress:identity.tax_customer_address,grandTotal:1070}
-const issue=async id=>(await db.query(`SELECT (or_issue_tax_invoice($1,$2,'2026-11-04',$3,'FA-1')).*`,[id,head,snapshot])).rows[0]
+const issue=async (id,document=snapshot)=>(await db.query(`SELECT (or_issue_tax_invoice($1,$2,'2026-11-04',$3,'FA-1')).*`,[id,head,document])).rows[0]
 const a=await issue(ids[1]),b=await issue(ids[2]),same=await issue(ids[1])
 assert.equal(a.invoice_no,'TRIV26110001');assert.equal(b.invoice_no,'TRIV26110002');assert.equal(same.invoice_no,a.invoice_no);assertions+=3
 await denied(()=>db.query(`UPDATE or_orders SET total_amount=1080 WHERE id=$1`,[ids[1]]),/ออกใบกำกับแล้ว/)
@@ -238,6 +238,76 @@ assert.equal((await reviewOrder()).rows[0].status,'ใบสั่งงาน')
 await db.exec('RESET ROLE')
 const audit = (await db.query('SELECT kind,action,reason,actor_id FROM or_tax_audit WHERE order_id=$1',[marketplace])).rows
 assert.deepEqual(audit,[{kind:'invoice',action:'approve',reason:'ตรวจแล้ว',actor_id:actor}]);assertions++
+
+// A replacement order used to copy the source request and appear as a second bill to issue.
+const normalizeClaimStart = baseline.indexOf('CREATE FUNCTION public.normalize_claim_billing_details(')
+await db.exec(baseline.slice(normalizeClaimStart,baseline.indexOf('$$;',baseline.indexOf('END;',normalizeClaimStart))+3))
+await db.exec(`CREATE TABLE or_claim_requests(
+  id uuid DEFAULT gen_random_uuid(), created_at timestamptz DEFAULT now(), created_claim_order_id uuid,
+  ref_order_id uuid, proposed_snapshot jsonb
+)`)
+const claim = '40000000-0000-0000-0000-000000000001'
+const issuedClaim = '40000000-0000-0000-0000-000000000002'
+const paidClaim = '40000000-0000-0000-0000-000000000003'
+const newClaim = '40000000-0000-0000-0000-000000000004'
+const newPaidClaim = '40000000-0000-0000-0000-000000000005'
+const addOrder = (id,billNo,total,details) => db.query(`
+  INSERT INTO or_orders(id,bill_no,status,admin_user,total_amount,billing_details)
+  VALUES($1,$2,'ตรวจสอบแล้ว','seller',$3,$4)`,[id,billNo,total,details])
+const shipping = {mobile_phone:'0800000000',address_line:'ที่อยู่สำหรับจัดส่ง'}
+const inherited = {...identity,...shipping,tax_requested_at:'2026-12-01T08:00:00Z'}
+const addClaimSource = id => db.query(`INSERT INTO or_claim_requests (created_claim_order_id,ref_order_id,proposed_snapshot)
+  VALUES($1,$2,$3)`,[id,ids[1],{order:{billing_details:inherited}}])
+await addOrder(claim,'REQ-COPIED-TAX',0,inherited)
+await addOrder(issuedClaim,'REQ-TAX-REGISTER',1070,inherited)
+await addOrder(paidClaim,'REQ-PAID-TAX',1070,{...identity,tax_requested_at:'2026-12-02T08:00:00Z'})
+for (const id of [claim,issuedClaim,paidClaim]) await addClaimSource(id)
+await action(claim,'invoice','approve')
+await action(issuedClaim,'invoice','approve')
+await issue(issuedClaim)
+// Simulate an older registered invoice with stale JSON status/flags.
+await db.exec("SELECT set_config('app.tax_write','yes',false)")
+await db.query(`UPDATE or_orders SET billing_details = billing_details - ARRAY['request_tax_invoice','account_confirmed_tax','tax_workflow'] WHERE id=$1`,[issuedClaim])
+await db.exec("SELECT set_config('app.tax_write','',false)")
+const findTaxQueue = async (state, billNo) => (await db.query(`SELECT or_tax_queue('invoice',$1,$2,0) result`,[state,billNo])).rows[0].result
+assert.equal((await findTaxQueue('approved','REQ-COPIED-TAX')).total,1);assertions++
+await db.exec(readFileSync('supabase/migrations/20261212100000_prevent_duplicate_tax_invoice_requests.sql','utf8'))
+const detailsFor = async id => (await db.query('SELECT billing_details FROM or_orders WHERE id=$1',[id])).rows[0].billing_details
+assert.deepEqual(await detailsFor(claim),shipping)
+assert.equal((await findTaxQueue('approved','REQ-COPIED-TAX')).total,0)
+assert.equal((await findTaxQueue('pending','REQ-COPIED-TAX')).total,0)
+assert.equal((await findTaxQueue('issued','REQ-TAX-REGISTER')).total,1)
+assert.equal((await findTaxQueue('approved','REQ-TAX-REGISTER')).total,0)
+assert.equal((await findTaxQueue('pending','REQ-TAX-REGISTER')).total,0)
+assert.equal((await findTaxQueue('pending','REQ-PAID-TAX')).total,1)
+assertions+=7
+await addOrder(newClaim,'REQ-NEW-TAX',0,[inherited,{withholding_requested:true}])
+assert.deepEqual(await detailsFor(newClaim),shipping);assertions++
+
+const patchTaxDetails = (id,patch) => db.query(`UPDATE or_orders SET billing_details=coalesce(billing_details,'{}')||$2 WHERE id=$1`,[id,patch])
+const duplicateRequest = /ขอได้เพียงครั้งเดียว/
+await denied(()=>patchTaxDetails(claim,identity),/บิลเคลมที่ไม่มียอดเรียกเก็บ/)
+await addOrder(newPaidClaim,'REQ-FIRST-TAX',1070,inherited)
+assert.deepEqual(await detailsFor(newPaidClaim),shipping);assertions++
+await patchTaxDetails(newPaidClaim,{...identity,tax_requested_at:'2026-12-12T08:00:00Z',tax_requested_by:sales})
+await denied(()=>patchTaxDetails(newPaidClaim,{...identity,tax_requested_at:'2026-12-12T08:00:01Z'}),duplicateRequest)
+assert.equal((await findTaxQueue('pending','REQ-FIRST-TAX')).total,1);assertions++
+await denied(()=>patchTaxDetails(issuedClaim,identity),duplicateRequest)
+await denied(()=>patchTaxDetails(paidClaim,{request_tax_invoice:false}),duplicateRequest)
+await denied(()=>patchTaxDetails(paidClaim,{tax_requested_at:'2026-12-03T08:00:00Z'}),duplicateRequest)
+await denied(()=>patchTaxDetails(paidClaim,{tax_customer_name:'ส่งใหม่'}),/แก้ไขคำขอที่บัญชีส่งกลับ/)
+await action(paidClaim,'invoice','reject',{reason:'แก้ชื่อ'})
+await uid(sales)
+await action(paidClaim,'invoice','resubmit',{...identity,tax_customer_name:'ชื่อหลังแก้'})
+await uid(actor)
+assert.equal((await findTaxQueue('pending','REQ-PAID-TAX')).total,1)
+assert.equal((await detailsFor(paidClaim)).tax_requested_at,'2026-12-02T08:00:00Z')
+assertions+=2
+await action(paidClaim,'invoice','approve')
+await issue(paidClaim,{...snapshot,customerName:'ชื่อหลังแก้'})
+assert.equal((await findTaxQueue('issued','REQ-PAID-TAX')).total,1)
+assert.equal((await findTaxQueue('approved','REQ-PAID-TAX')).total,0)
+assertions+=2
 
 console.log(`PASS: ${assertions} PostgreSQL workflow/payment assertions; no external database used`)
 await db.close()
