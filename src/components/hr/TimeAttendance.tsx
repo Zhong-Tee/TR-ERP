@@ -1,3 +1,4 @@
+import { fetchLateExemptions, LATE_CHANGED_EVENT } from '../../lib/lateAccumulationApi'
 import { lateDurationMinutes } from '../../lib/lateDuration'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { FiRefreshCw, FiMapPin, FiCamera, FiSearch, FiDownload, FiUpload } from 'react-icons/fi'
@@ -204,6 +205,9 @@ export default function TimeAttendance() {
   // ─── ใบรับรองเวลาของหัวหน้า (ใช้แทนบันทึกที่หายไป) ───
   const { user } = useAuthContext()
   const [myEmployeeId, setMyEmployeeId] = useState('')
+  const [attendanceError, setAttendanceError] = useState('')
+  const [exemptions, setExemptions] = useState(new Map<string,string>())
+  const exemptionOf = (entry: HRTimeEntry) => exemptions.get(`${entry.employee_id}|${entry.work_date}`)
   const [certifications, setCertifications] = useState<HRTimeCertification[]>([])
   const [certForm, setCertForm] = useState<{
     employee: HREmployee
@@ -299,7 +303,9 @@ export default function TimeAttendance() {
     const empSchedId = (entry.employee as (HREmployee & { work_schedule_id?: string }))?.work_schedule_id
     const assigned = empSchedId ? schedules.find((s) => s.id === empSchedId && s.is_active) : undefined
     const sched = assigned ?? defaultSchedule ?? FALLBACK_SCHEDULE
-    return attendanceLateMinutes(entry, sched, approvedLeaves, approvedWFH)
+    return attendanceLateMinutes(entry, sched, approvedLeaves, approvedWFH, {
+      exempt: !!exemptionOf(entry), certifiedTime: certOf(entry.employee_id, entry.work_date, 'clock_in')?.certified_time,
+    })
   }
 
   /** นาทีที่ออกก่อนเวลาเลิกงาน ของบันทึกออกงาน (clock_out) ตามมาตรฐานเวลาของพนักงาน */
@@ -328,18 +334,21 @@ export default function TimeAttendance() {
         return
       }
 
-      const [data, leaves, wfh, certs] = await Promise.all([
+      const [data, leaves, wfh, certs, exempt] = await Promise.all([
         dataPromise,
         fetchLeaveRequests({ status: 'approved' }),
         fetchWFHRequests({ status: 'approved' }),
-        dateFrom && dateTo ? fetchTimeCertifications(dateFrom, dateTo) : Promise.resolve([]),
+        fetchTimeCertifications(dateFrom || '1900-01-01', dateTo || '9999-12-31'),
+        fetchLateExemptions(dateFrom, dateTo),
       ])
       setEntries(data)
       setApprovedLeaves(leaves)
       setApprovedWFH(wfh)
       setCertifications(certs)
+      setExemptions(exempt)
+      setAttendanceError('')
     } catch (e) {
-      console.error('Error loading time entries:', e)
+      setAttendanceError(e instanceof Error ? e.message : 'โหลดเวลาทำงานไม่สำเร็จ')
     } finally {
       if (!silent) setEntriesLoading(false)
     }
@@ -368,6 +377,9 @@ export default function TimeAttendance() {
       }, 800)
     }
 
+    const refreshAttendance = () => scheduleRealtimeRefresh(true)
+    window.addEventListener('focus', refreshAttendance)
+    window.addEventListener(LATE_CHANGED_EVENT, refreshAttendance)
     const channel = supabase
       .channel('hr_time_entries_live')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'hr_time_entries' }, (payload) => {
@@ -384,6 +396,7 @@ export default function TimeAttendance() {
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'hr_leave_requests' }, () => scheduleRealtimeRefresh(true))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'hr_wfh_requests' }, () => scheduleRealtimeRefresh(true))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'hr_late_exceptions' }, refreshAttendance)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'hr_time_certifications' }, () => scheduleRealtimeRefresh(true))
       .subscribe()
     return () => {
@@ -392,6 +405,8 @@ export default function TimeAttendance() {
         realtimeRefreshTimerRef.current = null
       }
       realtimeNeedsRelatedRef.current = false
+      window.removeEventListener('focus', refreshAttendance)
+      window.removeEventListener(LATE_CHANGED_EVENT, refreshAttendance)
       supabase.removeChannel(channel)
     }
   }, [dateFrom, dateTo, loadEntries, typeFilter])
@@ -487,7 +502,7 @@ export default function TimeAttendance() {
       const lastDay = new Date(y, m, 0).getDate()
       const monthEnd = `${summaryMonth}-${String(lastDay).padStart(2, '0')}`
 
-      const [monthEntries, employees, leaves, scheds, calendarDays, companyHolidays, wfh] = await Promise.all([
+      const [monthEntries, employees, leaves, scheds, calendarDays, companyHolidays, wfh, exempt, certs] = await Promise.all([
         fetchTimeEntries({ date_from: monthStart, date_to: monthEnd, limit: 20000 }),
         fetchEmployees(),
         fetchLeaveRequests({ status: 'approved' }),
@@ -495,8 +510,12 @@ export default function TimeAttendance() {
         fetchWorkCalendar(monthStart, monthEnd),
         fetchCompanyHolidays(monthStart, monthEnd),
         fetchWFHRequests({ status: 'approved' }),
+        fetchLateExemptions(monthStart, monthEnd),
+        fetchTimeCertifications(monthStart, monthEnd),
       ])
 
+      const certifiedIn = new Map(certs.filter(c => c.entry_type === 'clock_in')
+        .map(c => [`${c.employee_id}|${c.work_date}`, c.certified_time]))
       const schedById = new Map(scheds.map((s) => [s.id, s]))
       const fallbackSched =
         scheds.find((s) => s.is_default && s.is_active) ?? scheds.find((s) => s.is_active) ?? FALLBACK_SCHEDULE
@@ -571,7 +590,10 @@ export default function TimeAttendance() {
         let lateCount = 0
         let lateMinutes = 0
         firstInByDate.forEach((e) => {
-          const lateMin = attendanceLateMinutes(e, sched, leaves, wfh)
+          const key = `${e.employee_id}|${e.work_date}`
+          const lateMin = attendanceLateMinutes(e, sched, leaves, wfh, {
+            exempt: exempt.has(key), certifiedTime: certifiedIn.get(key),
+          })
           if (lateMin > 0) {
             lateCount++
             lateMinutes += lateMin
@@ -630,15 +652,23 @@ export default function TimeAttendance() {
 
       rows.sort((a, b) => (a.employee.employee_code ?? '').localeCompare(b.employee.employee_code ?? ''))
       setSummaryRows(rows)
+      setAttendanceError('')
     } catch (e) {
-      console.error('Error loading summary:', e)
+      setAttendanceError(e instanceof Error ? e.message : 'โหลดสรุปเวลาไม่สำเร็จ')
     } finally {
       setSummaryLoading(false)
     }
   }, [summaryMonth])
 
   useEffect(() => {
-    if (activeTab === 'summary') loadSummary()
+    if (activeTab !== 'summary') return
+    void loadSummary()
+    window.addEventListener('focus', loadSummary)
+    window.addEventListener(LATE_CHANGED_EVENT, loadSummary)
+    return () => {
+      window.removeEventListener('focus', loadSummary)
+      window.removeEventListener(LATE_CHANGED_EVENT, loadSummary)
+    }
   }, [activeTab, loadSummary])
 
   const filteredSummary = useMemo(() => {
@@ -707,7 +737,8 @@ export default function TimeAttendance() {
           request.employee_id === employee.id && request.start_date <= entry.work_date && request.end_date >= entry.work_date,
         )
         let expected = parseTimeToMinutes((override?.work_start || wfh?.start_time || effectiveSchedule.work_start).slice(0, 5))
-        const actual = localMinutes(entry.entry_time)
+        if (exemptionOf(entry)) return 0
+        const actual = localMinutes(certOf(entry.employee_id, entry.work_date, 'clock_in')?.certified_time ?? entry.entry_time)
         const leaves = dayLeaves(employee.id, entry.work_date)
         if (leaves.some((leave) => leave.leave_mode !== 'hourly')) return 0
         const ranges = leaves
@@ -767,6 +798,10 @@ export default function TimeAttendance() {
             const status = dashStatusOf(row, lateMin, date < today)
             statusKey = status.key
             statusLabel = status.label
+            if (row.clockIn && exemptionOf(row.clockIn)) {
+              statusLabel = `รับรองแล้ว · ไม่นับสาย · ${exemptionOf(row.clockIn)}`
+              if (statusKey === 'normal') statusKey = 'certified'
+            }
           }
 
           reportDays.push({
@@ -795,7 +830,7 @@ export default function TimeAttendance() {
         'แผนก': deptName(day.employee),
         'เข้างาน': day.row.clockIn ? fmtClock(day.row.clockIn.entry_time) : '',
         'ออกงาน': day.row.clockOut ? fmtClock(day.row.clockOut.entry_time) : '',
-        'สาย (วัน)': day.lateMin > 0 ? minutesToHHMM(day.lateMin) : day.row.clockIn ? 'ตรงเวลา' : '',
+        'สาย (วัน)': day.lateMin > 0 ? minutesToHHMM(day.lateMin) : day.row.clockIn ? (exemptionOf(day.row.clockIn) ? 'ไม่นับสาย' : 'ตรงเวลา') : '',
         'เข้า OT': day.row.otIn ? fmtClock(day.row.otIn.entry_time) : '',
         'ออก OT': day.row.otOut ? fmtClock(day.row.otOut.entry_time) : '',
         'OT รวม (วัน)': day.otMin > 0 ? minutesToHHMM(day.otMin) : '',
@@ -844,7 +879,7 @@ export default function TimeAttendance() {
             'แผนก': entry.employee?.department?.name ?? '-', 'ประเภท': ENTRY_LABELS[entry.entry_type],
             'วันที่': new Date(`${entry.work_date}T00:00:00`).toLocaleDateString('th-TH'),
             'เวลา': new Date(entry.entry_time).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-            'สาย / ออกก่อน': entry.entry_type === 'clock_in' ? (lateMin > 0 ? `สาย ${minutesToHHMM(lateMin)}` : 'ตรงเวลา')
+            'สาย / ออกก่อน': entry.entry_type === 'clock_in' ? (lateMin > 0 ? `สาย ${minutesToHHMM(lateMin)}` : exemptionOf(entry) ? 'รับรองแล้ว · ไม่นับสาย' : 'ตรงเวลา')
               : entry.entry_type === 'clock_out' ? (earlyMin > 0 ? `ออกก่อน ${minutesToHHMM(earlyMin)}` : 'ครบเวลา') : '-',
             'จุดบันทึก': entry.location_name ?? '-', 'ระยะ (ม.)': entry.distance_m != null ? Math.round(entry.distance_m) : '',
           }
@@ -933,7 +968,7 @@ export default function TimeAttendance() {
       // completes. Revoking immediately can make the download require a retry.
       window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
     } catch (error) {
-      window.alert(error instanceof Error ? `Export Excel ไม่สำเร็จ: ${error.message}` : 'Export Excel ไม่สำเร็จ')
+      setAttendanceError(error instanceof Error ? `Export Excel ไม่สำเร็จ: ${error.message}` : 'Export Excel ไม่สำเร็จ')
     } finally {
       setExportingEntries(false)
     }
@@ -962,6 +997,7 @@ export default function TimeAttendance() {
 
   return (
     <div className="space-y-4">
+      {attendanceError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{attendanceError}</p>}
       <div className="flex items-center justify-between flex-wrap gap-2">
         <h1 className="text-xl font-bold text-gray-800">เวลาทำงาน</h1>
         {defaultSchedule && (
@@ -1123,6 +1159,7 @@ export default function TimeAttendance() {
             <AttendanceDashboard
               groups={dashboardGroups}
               lateOf={entryLateMinutes}
+              exemptionOf={exemptionOf}
               today={todayStr()}
               certOf={certOf}
               onCertify={(employee, workDate, entryType) => {
@@ -1174,7 +1211,9 @@ export default function TimeAttendance() {
                       </td>
                       <td className="p-3 text-center tabular-nums">
                         {e.entry_type === 'clock_in'
-                          ? entryLateMinutes(e) > 0
+                          ? exemptionOf(e)
+                            ? <span className="text-emerald-700 text-xs">รับรองแล้ว · ไม่นับสาย<br />{exemptionOf(e)}</span>
+                            : entryLateMinutes(e) > 0
                             ? <span className="text-red-600 font-semibold">สาย {minutesToHHMM(entryLateMinutes(e))}</span>
                             : <span className="text-emerald-600 text-xs">ตรงเวลา</span>
                           : e.entry_type === 'clock_out'
@@ -1460,12 +1499,14 @@ function CertifiedSlot({ cert, onCertify }: { cert?: HRTimeCertification; onCert
 function AttendanceDashboard({
   groups,
   lateOf,
+  exemptionOf,
   today,
   certOf,
   onCertify,
 }: {
   groups: { date: string; rows: DashRow[] }[]
   lateOf: (e: HRTimeEntry) => number
+  exemptionOf: (e: HRTimeEntry) => string | undefined
   today: string
   certOf: (employeeId: string, workDate: string, entryType: 'clock_in' | 'clock_out') => HRTimeCertification | undefined
   onCertify: (employee: HREmployee, workDate: string, entryType: 'clock_in' | 'clock_out') => void
@@ -1483,7 +1524,14 @@ function AttendanceDashboard({
           in: !!certOf(r.employee.id, date, 'clock_in'),
           out: !!certOf(r.employee.id, date, 'clock_out'),
         }
-        return { r, lateMin, otMin, status: dashStatusOf(r, lateMin, isPast, certified) }
+        const status = dashStatusOf(r, lateMin, isPast, certified)
+        const reason = r.clockIn && exemptionOf(r.clockIn)
+        if (reason && (status.key === 'normal' || status.key === 'certified')) {
+          status.key = 'certified'
+          status.label = 'รับรองแล้ว · ไม่นับสาย'
+          status.cls = 'bg-emerald-100 text-emerald-800'
+        }
+        return { r, lateMin, otMin, status, reason }
       })
       .sort((a, b) => b.status.sev - a.status.sev || empName(a.r.employee).localeCompare(empName(b.r.employee), 'th'))
 
@@ -1568,7 +1616,7 @@ function AttendanceDashboard({
               </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
-              {visible.map(({ r, lateMin, otMin, status }) => {
+              {visible.map(({ r, lateMin, otMin, status, reason }) => {
                 const isPast = date < today
                 const dept = (r.employee as HREmployee & { department?: { name?: string } }).department?.name
                 return (
@@ -1591,7 +1639,10 @@ function AttendanceDashboard({
                         {r.clockIn ? (
                           <>
                             <div className="font-bold text-gray-800 tabular-nums">{fmtClock(r.clockIn.entry_time)}</div>
-                            {lateMin > 0 ? (
+                            {certOf(r.employee.id, date, 'clock_in') && (
+                              <div className="text-[11px] text-sky-700">รับรองเวลา {fmtClock(certOf(r.employee.id, date, 'clock_in')!.certified_time)}</div>
+                            )}
+                            {reason ? <div className="break-words text-[11px] text-emerald-700">ไม่นับสาย · {reason}</div> : lateMin > 0 ? (
                               <div className="text-[11px] font-medium text-red-600">สาย {minutesToHHMM(lateMin)}</div>
                             ) : (
                               <div className="text-[11px] text-emerald-600">ตรงเวลา</div>

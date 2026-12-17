@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { FiRefreshCw, FiDownload, FiLock, FiSearch, FiPlus, FiTrash2, FiAlertCircle, FiChevronDown } from 'react-icons/fi'
 import * as XLSX from 'xlsx'
 import Modal from '../ui/Modal'
+import { LateOutcomeSelect } from './LateAppealReview'
+import { decideLateAppeal, type LateOutcome } from '../../lib/lateAccumulationApi'
 import LateAccumulation from './LateAccumulation'
 import { useLateWarningCount } from '../../lib/useLateWarningCount'
 import PhotoLightbox from './PhotoLightbox'
@@ -190,8 +192,9 @@ export default function WorkScore() {
   const [appeals, setAppeals] = useState<HRScoreAppeal[]>([])
   const [annualPeriods, setAnnualPeriods] = useState<HRScorePeriod[]>([])
   const [annualLoading, setAnnualLoading] = useState(false)
+  const [appealRules, setAppealRules] = useState<ScoreRule[]>([])
   const [appealsLoading, setAppealsLoading] = useState(false)
-  const [reviewForm, setReviewForm] = useState<{ appeal: HRScoreAppeal; accept: boolean; note: string; payableDay: '' | '0' | '0.5' | '1' } | null>(null)
+  const [reviewForm, setReviewForm] = useState<{ appeal: HRScoreAppeal; lateOutcome?: LateOutcome; accept: boolean; note: string; payableDay: '' | '0' | '0.5' | '1' } | null>(null)
   const [reviewError, setReviewError] = useState('')
 
   const category = useMemo(() => categories.find((c) => c.id === categoryId) ?? null, [categories, categoryId])
@@ -331,7 +334,9 @@ export default function WorkScore() {
   const loadAppeals = useCallback(async () => {
     setAppealsLoading(true)
     try {
-      setAppeals(await fetchScoreAppeals())
+      const [items, allRules] = await Promise.all([fetchScoreAppeals(), fetchScoreRules()])
+      setAppeals(items)
+      setAppealRules(allRules)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'โหลดคำทักท้วงไม่สำเร็จ')
     } finally {
@@ -575,12 +580,21 @@ export default function WorkScore() {
     }
   }
 
+  // Appeals cover every category, independent of the selected monthly score tab.
+  const reviewCode = reviewForm?.appeal.event_code ?? ''
+  const reviewRule = appealRules.find(rule => rule.event_code === reviewCode)
+  const reviewingLate = reviewForm?.accept && reviewCode.startsWith('late_') && reviewCode !== 'late_repeat'
+    && !reviewCode.endsWith('_reversed') && (!reviewRule || (reviewRule.group_code === 'attendance' && !reviewRule.counts_event_prefix))
   const submitReview = async () => {
     if (!reviewForm) return
     const note = reviewForm.note.trim()
     // ปฏิเสธต้องมีเหตุผลเสมอ — พนักงานต้องรู้ว่าทำไมถึงไม่ได้คะแนนคืน
     if (!reviewForm.accept && !note) {
       setReviewError('ต้องระบุเหตุผลที่ปฏิเสธ')
+      return
+    }
+    if (reviewingLate && (!reviewForm.lateOutcome || !note)) {
+      setReviewError('กรุณาเลือกผลต่อการมาสายและระบุเหตุผล')
       return
     }
     const isAbsence = ['absent', 'absent_pending_leave'].includes(reviewForm.appeal.event_code)
@@ -595,7 +609,8 @@ export default function WorkScore() {
     setSaving(true)
     setReviewError('')
     try {
-      if (reviewForm.accept) await acceptScoreAppeal(reviewForm.appeal.id, note || undefined, Number(reviewForm.payableDay || 0) as 0 | 0.5 | 1)
+      if (reviewingLate && reviewForm.lateOutcome) await decideLateAppeal(reviewForm.appeal.id, reviewForm.lateOutcome, note, false)
+      else if (reviewForm.accept) await acceptScoreAppeal(reviewForm.appeal.id, note || undefined, Number(reviewForm.payableDay || 0) as 0 | 0.5 | 1)
       else await rejectScoreAppeal(reviewForm.appeal.id, myEmployeeId, note)
       setReviewForm(null)
       await loadAppeals()
@@ -889,6 +904,9 @@ export default function WorkScore() {
                         ) : (
                           <div className="space-y-1">
                             <span className="text-xs text-gray-400">{a.decision_note ?? '-'}</span>
+                            {a.late_decision && <div title={a.late_decision.reason} className="text-xs text-emerald-700">
+                              {a.late_decision.outcome === 'exempt' ? 'คืนคะแนนและยกเว้นสาย' : 'คืนคะแนนอย่างเดียว'}
+                            </div>}
                             {a.payroll_approval ? <div className="text-xs text-emerald-700" title={a.payroll_approval.note}>รับรองค่าจ้าง {Number(a.payroll_approval.payable_day) === 1 ? 'เต็มวัน' : 'ครึ่งวัน'}</div>
                               : a.status === 'accepted' && ['absent', 'absent_pending_leave'].includes(a.event_code) && <button type="button" disabled={saving} onClick={() => { setReviewError(''); setReviewForm({ appeal: a, accept: true, note: '', payableDay: '' }) }} className="block rounded-lg bg-blue-50 px-2 py-1 text-xs text-blue-700">รับรองค่าจ้าง</button>}
                           </div>
@@ -931,6 +949,8 @@ export default function WorkScore() {
               <div className="rounded-lg bg-surface-50 border border-surface-200 px-3 py-2 text-sm text-gray-600">
                 {reviewForm.appeal.reason}
               </div>
+              {reviewingLate && <LateOutcomeSelect value={reviewForm.lateOutcome}
+                onChange={lateOutcome => setReviewForm({ ...reviewForm, lateOutcome })} />}
               {reviewForm.accept && ['absent', 'absent_pending_leave'].includes(reviewForm.appeal.event_code) && (
                 <label className="block text-sm">
                   <span className="text-gray-600">สิทธิ์ค่าจ้างวันที่ทักท้วง</span>
@@ -947,7 +967,7 @@ export default function WorkScore() {
               )}
               <label className="block text-sm">
                 <span className="text-gray-600">
-                  เหตุผล{reviewForm.accept && Number(reviewForm.payableDay) === 0 ? ' (ไม่บังคับ)' : ' (บังคับ)'}
+                  เหตุผล{reviewForm.accept && !reviewingLate && Number(reviewForm.payableDay) === 0 ? ' (ไม่บังคับ)' : ' (บังคับ)'}
                 </span>
                 <textarea
                   rows={3}
@@ -966,7 +986,7 @@ export default function WorkScore() {
                   className={`px-4 py-2 rounded-xl text-white text-sm disabled:opacity-50 ${
                     reviewForm.accept ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-red-600 hover:bg-red-700'
                   }`}>
-                  {saving ? 'กำลังบันทึก...' : reviewForm.appeal.status === 'accepted' ? 'บันทึกการรับรองค่าจ้าง' : reviewForm.accept ? 'ยอมรับและคืนคะแนน' : 'ปฏิเสธ'}
+                  {saving ? 'กำลังบันทึก...' : reviewForm.appeal.status === 'accepted' ? 'บันทึกการรับรองค่าจ้าง' : reviewForm.lateOutcome === 'exempt' ? 'คืนคะแนนและยกเว้นสาย' : reviewForm.accept ? 'ยอมรับและคืนคะแนน' : 'ปฏิเสธ'}
                 </button>
               </div>
             </div>

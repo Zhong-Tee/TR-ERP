@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { FiRefreshCw, FiSearch } from 'react-icons/fi'
+import LateAppealReview from './LateAppealReview'
 import Modal from '../ui/Modal'
 import { supabase } from '../../lib/supabase'
 import {
-  createLateWarning, fetchLateAccumulation, lateLevelLabels, LATE_CHANGED_EVENT,
+  createLateWarning, fetchLateAppealBacklog, type LateAppealCandidate, fetchLateAccumulation, lateLevelLabels, LATE_CHANGED_EVENT,
   saveLateStartDate, setLateException,
   type LateAccumulationData, type LateAccumulationRow, type LateIncident,
 } from '../../lib/lateAccumulationApi'
@@ -14,12 +15,14 @@ const dateText = (date: string | null) => date ? new Date(`${date}T00:00:00+07:0
 const clock = (min: number) => `${Math.floor(min / 60).toString().padStart(2, '0')}:${(min % 60).toString().padStart(2, '0')}`
 const statuses: Record<string, string> = {
   draft: 'ร่าง', pending_review: 'รอตรวจ', changes_requested: 'รอแก้ไข', pending_approval: 'รออนุมัติ',
+  acknowledged: 'รับทราบแล้ว', acknowledgement_refused: 'ปฏิเสธรับทราบ', closed: 'ปิดเคส',
   approved: 'อนุมัติแล้ว', pending_acknowledgement: 'รอรับทราบ', termination_review: 'รอพิจารณาทางวินัย',
 }
 
 export default function LateAccumulation() {
   const navigate = useNavigate()
   const [data, setData] = useState<LateAccumulationData | null>(null)
+  const [backlog, setBacklog] = useState<LateAppealCandidate[]>([])
   const [startDate, setStartDate] = useState('')
   const lastServerDate = useRef('')
   const [search, setSearch] = useState('')
@@ -32,7 +35,8 @@ export default function LateAccumulation() {
   const [exception, setException] = useState<{ incident: LateIncident; exempt: boolean; reason: string } | null>(null)
   const load = useCallback(async () => {
     try {
-      const result = await fetchLateAccumulation()
+      const [result, pending] = await Promise.all([fetchLateAccumulation(), fetchLateAppealBacklog()])
+      setBacklog(pending)
       setData(result)
       const previousServerDate = lastServerDate.current
       setStartDate(previous => !previous || previous === previousServerDate ? result.start_date : previous)
@@ -73,7 +77,15 @@ export default function LateAccumulation() {
       <div><h2 className="text-lg font-semibold">สะสมการมาสาย</h2><p className="text-sm text-gray-500">ครบ 3 ครั้ง หรือ 120 นาที · ไม่สายครบ 120 วัน รีเซ็ตเฉพาะยอดสะสม</p></div>
       <button disabled={busy} onClick={() => { setLoading(true); void load() }} className={`${inputClass} flex items-center gap-2`}><FiRefreshCw />รีเฟรช</button>
     </div>
-    {error && <div role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{error}</div>}
+    {data && <LateAppealReview candidates={backlog} onSaved={load} />}
+    {data?.rows.some(row => row.review_cases.length > 0) && <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm">
+      <h3 className="font-semibold text-red-800">ใบเตือนที่ต้องทบทวน · ข้อมูลการมาสายเปลี่ยนแปลง</h3>
+      {data.rows.flatMap(row => row.review_cases.map(c => <button key={c.id} type="button"
+        className="block py-1 text-left text-blue-800 underline" onClick={() => navigate(`/hr/warnings?case=${c.id}`)}>
+        {row.employee_code} · {row.employee_name} · {c.case_number} ({statuses[c.status] ?? c.status}) · {c.changed_dates.map(dateText).join(', ')}
+      </button>))}
+    </div>}
+    {error && <div role="alert"  className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{error}</div>}
     <div className="flex flex-wrap items-end gap-3">
       <div className="self-center text-sm">วันเริ่มใช้กฎ <span className="ml-2 font-semibold text-gray-800">{dateText(data?.start_date ?? null)}</span></div>
       <button disabled={busy || !data || data.settings_locked} onClick={() => { if (data) { setStartDate(data.start_date); setError(''); setDateEditorOpen(true) } }} className="rounded-lg bg-emerald-600 px-3 py-2 text-sm text-white disabled:opacity-40">แก้ไขวันที่เริ่ม</button>

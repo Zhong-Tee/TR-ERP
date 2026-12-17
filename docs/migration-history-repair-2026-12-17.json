@@ -1,0 +1,120 @@
+{
+  "project": "zkzjbhvsltbwbtteihiy",
+  "environment": "production",
+  "date": "2026-12-17",
+  "cli": "2.54.11",
+  "checksum": "SHA-256 of UTF-8 SQL with LF line endings",
+  "previouslyRecorded": [
+    "20261104140132_production_baseline.sql",
+    "20261105110000_preserve_wms_on_work_order_recreation.sql",
+    "20261203100000_sales_targets.sql",
+    "20261208110000_cancel_goods_receipt.sql",
+    "20261215100000_hr_late_appeal_decisions.sql"
+  ],
+  "historyRepairOnly": [
+    {
+      "file": "20261104150000_recover_legacy_tax_invoice.sql",
+      "sha256": "0075ae722df687054ff798dadefa04e6d060c74dfb44fc3b8f17e18e5a18067e"
+    },
+    {
+      "file": "20261105090000_fix_marketplace_generated_receivable_guards.sql",
+      "sha256": "aac7018a8041aedee9cc36e0c846f9b22544d2a81bf8337b4d660ea4886e997a"
+    },
+    {
+      "file": "20261105093000_search_tax_queue_identity.sql",
+      "sha256": "236fede6d45b1a91b99490fa3741bad2434aaba663c5eb9e7fc399a2782384af"
+    },
+    {
+      "file": "20261105100000_normalize_tax_identity_validation.sql",
+      "sha256": "1e0dfbdbb52c943522cf17dd4efb05b4a36997014fec9e937f7f53332ab701f1"
+    },
+    {
+      "file": "20261105120000_transport_billing_lookup.sql",
+      "sha256": "62e25ab0a0f751b64e7e4e7a0c97ad8d505dad007cfbd07ce94abe92994dd62a"
+    },
+    {
+      "file": "20261112100000_manual_slip_overpayment.sql",
+      "sha256": "9622e4795880afc309378af9da663de99939a90e133f15424e47f5e95e84a2cc"
+    },
+    {
+      "file": "20261116100000_wy_import_discount_exemption.sql",
+      "sha256": "c856253d90e61e6d04f290c7fd2d7faa0c73c47172b6e4eea02674f4cd1e96ee"
+    },
+    {
+      "file": "20261202100000_plan_work_order_conditions_access.sql",
+      "sha256": "0369e52e69b7ff8dfd9ec3b991b870fcc3de8351da868b866ca8c28e8397be6e"
+    },
+    {
+      "file": "20261203102000_sample_item_costs.sql",
+      "sha256": "0a3331a1838c2e81ebf721b88154ff8a53098e6da6a3a43442f8e53d9783ca06"
+    },
+    {
+      "file": "20261203103000_sample_sellers.sql",
+      "sha256": "4384ed3e5ac5780b404c61611376a102cf2783002447fcc26ab4c7fd18228b68"
+    },
+    {
+      "file": "20261203104000_trial_balance_period_channels.sql",
+      "sha256": "c20cd74cb9355b59ea511be8f2a72a712cc079216df2ffce3746818a564f86af"
+    },
+    {
+      "file": "20261203105000_trial_balance_query_performance.sql",
+      "sha256": "98a38c73cdef987b35ea053f12487b884b93f48ecc90ce52b1f8df29edc8865d"
+    },
+    {
+      "file": "20261203110000_order_automatic_gift_settings.sql",
+      "sha256": "221e2cc2784aea669944e780153715e81378d3ee4d081fa3034ca77c5eba3417"
+    },
+    {
+      "file": "20261208100000_allow_marketplace_tax_invoice_approval.sql",
+      "sha256": "bf4021e722b1def2d370300ad32bb803f6a1f86eecaf453d47e2d5e9f30611a4"
+    },
+    {
+      "file": "20261208120000_purchase_freight_legs.sql",
+      "sha256": "b0ea1105f774a8a0f7a1e9663efb4fc67a61ee9dc44e5a3f0b1ebca699af8fa7"
+    },
+    {
+      "file": "20261209100000_stock_transfer_snapshots.sql",
+      "sha256": "6a35c23158dd0842fd635408f229c9af7a9478fe3d4a6f62dba7bc9b4583d6a7"
+    },
+    {
+      "file": "20261212100000_prevent_duplicate_tax_invoice_requests.sql",
+      "sha256": "e85e938a4510c5bfdd47d9a8f45242717425fcb551f342d4b3adfc3107aa350a"
+    }
+  ],
+  "verification": [
+    "Compared current function bodies, signatures and security modes against the latest applicable definitions. Checked relevant tables, columns, indexes, RLS policy names and triggers.",
+    "Later definitions supersede earlier revisions of guard_marketplace_review_order, or_tax_queue and rpc_trial_balance_summary. The earlier SQL was not replayed.",
+    "The checks establish the current schema for reconciliation. They do not prove historical execution of individual SQL statements or data changes.",
+    "After repair, all 22 recorded versions and names matched local files. A dry run with --include-all returned only the two outstanding files."
+  ],
+  "appliedAfterRepair": [
+    {
+      "file": "20261110140000_discount_queue_snapshot_details.sql",
+      "sha256": "7ad11f34b4060c7dcb3a8fdb508b551c892ac220119b9b6685b1ab4d5937426a"
+    },
+    {
+      "file": "20261203101000_claim_request_events.sql",
+      "sha256": "ddb7ff44d98bf6a68309867ac61dd5c76c9895cfe1a769382480082290aedfe1"
+    }
+  ],
+  "finalVerification": {
+    "checkedAt": "2026-12-17T03:10:04.645Z",
+    "matchedVersionsAndNames": 24,
+    "pending": [],
+    "dryRun": "Remote database is up to date.",
+    "functionBodiesMatch": true,
+    "productionChecks": {
+      "backfilled": 1,
+      "grants_ok": true,
+      "historical_reviews": 1,
+      "index_valid": true,
+      "missing_reviews": 0,
+      "queue_access_ok": true,
+      "queue_hash": "68cf31bcf61e7ac6b6d8f2790a53d555",
+      "read_policy": true,
+      "rls_enabled": true,
+      "trigger_enabled": true,
+      "trigger_hash": "f5d8f6ee39b7444b35b0de3f14dae123"
+    }
+  }
+}

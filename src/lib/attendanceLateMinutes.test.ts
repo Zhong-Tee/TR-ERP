@@ -14,6 +14,13 @@ const leave = (mode: string, start?: string, end?: string) => ({
 } as HRLeaveRequest)
 
 describe('shared attendance late calculation', () => {
+  it('preserves raw scans and respects exemptions and explicit certified times', () => {
+    const scan = entry(8, 48)
+    expect(attendanceLateMinutes(scan, schedule, [], [], { exempt: true })).toBe(0)
+    expect(attendanceLateMinutes(scan, schedule, [], [], { certifiedTime: entry(8, 30).entry_time })).toBe(0)
+    expect(attendanceLateMinutes(scan, schedule, [], [], { certifiedTime: entry(8, 40).entry_time })).toBe(10)
+    expect(attendanceLateMinutes(scan, schedule, [], [])).toBe(18)
+  })
   it('uses approved WFH start time for the screenshot scenario', () => {
     expect(attendanceLateMinutes(entry(14, 0), schedule, [], wfh)).toBe(0)
     expect(attendanceLateMinutes(entry(14, 15), schedule, [], wfh)).toBe(15)

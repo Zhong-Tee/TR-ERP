@@ -45,3 +45,15 @@ INSERT INTO hr_employees(id,employee_code,first_name,last_name,user_id) VALUES
  ('00000000-0000-0000-0000-000000000011','E001','Test','Employee','00000000-0000-0000-0000-000000000002'),
  ('00000000-0000-0000-0000-000000000012','HR001','HR','Manager','00000000-0000-0000-0000-000000000001');
 SELECT set_config('request.jwt.claim.sub','00000000-0000-0000-0000-000000000001',false);
+
+-- Score appeal integration. The migration installs the actual production credit procedure.
+CREATE FUNCTION hr_is_admin() RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT check_user_role(auth.uid(),ARRAY['superadmin','admin','account','hr']);
+$$;
+CREATE TABLE hr_score_rules(event_code text PRIMARY KEY,group_code text,counts_event_prefix text);
+INSERT INTO hr_score_rules VALUES ('late_16_30','attendance',null),('late_repeat','attendance_cumulative','late_');
+CREATE TABLE hr_score_appeals(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), employee_id uuid,
+ event_date date,event_code text,category_id uuid,points numeric,reason text,status text,
+ reviewed_by uuid,reviewed_at timestamptz,decision_note text);
+CREATE TABLE hr_score_events(employee_id uuid,event_date date,category_id uuid,event_code text,points numeric,
+ source text,ref_table text,ref_id uuid,detail jsonb,note text,created_by uuid);

@@ -71,6 +71,7 @@ export default function EmployeeTimeClock() {
   const { user } = useAuthContext()
   const [employee, setEmployee] = useState<HREmployee | null>(null)
   const [locations, setLocations] = useState<HRClockLocation[]>([])
+  const [clockReview, setClockReview] = useState<{ exempt: boolean; certified_time: string | null }>()
   const [todayEntries, setTodayEntries] = useState<HRTimeEntry[]>([])
   const [otRequests, setOtRequests] = useState<HROTRequest[]>([])
   const [schedule, setSchedule] = useState<HRWorkSchedule | null>(null)
@@ -96,7 +97,7 @@ export default function EmployeeTimeClock() {
       setEmployee(emp)
       if (!emp) return
       const today = todayStr()
-      const [locs, entries, ots, scheds, wfhRequests, leaves, visibleEntries] = await Promise.all([
+      const [locs, entries, ots, scheds, wfhRequests, leaves, visibleEntries, review] = await Promise.all([
         fetchClockLocations(true),
         fetchTimeEntries({ employee_id: emp.id, date_from: today, date_to: today }),
         fetchOTRequests({ employee_id: emp.id }),
@@ -106,9 +107,12 @@ export default function EmployeeTimeClock() {
           : Promise.resolve([] as HRWFHRequest[]),
         fetchLeaveRequests({ employee_id: emp.id, status: 'approved' }).catch(() => [] as HRLeaveRequest[]),
         fetchPortalVisibleTimeEntries(today).catch(() => [] as HRPortalVisibleTimeEntry[]),
+        supabase.rpc('hr_my_clock_in_review', { p_date: today }),
       ])
       setLocations(locs)
       setTodayEntries(entries)
+      setClockReview(review.data ?? undefined)
+      if (review.error) setMessage({ type: 'error', text: 'ตรวจสอบผลรับรองเวลาไม่ได้ กรุณารีเฟรชอีกครั้ง' })
       setOtRequests(ots.slice(0, 10))
       setApprovedWFHToday(wfhRequests[0] ?? null)
       setApprovedLeavesToday(leaves.filter((r) => r.start_date <= today && r.end_date >= today))
@@ -169,8 +173,8 @@ export default function EmployeeTimeClock() {
 
   /** นาทีที่สายจากเวลาเริ่มงาน เมื่อเกินผ่อนผัน (เฉพาะเข้างานปกติ) — 0 = ไม่สาย */
   const lateMinutes = (entry: HRTimeEntry): number => {
-    if (entry.entry_type !== 'clock_in' || !effectiveWorkStart) return 0
-    const d = new Date(entry.entry_time)
+    if (entry.entry_type !== 'clock_in' || !effectiveWorkStart || clockReview?.exempt) return 0
+    const d = new Date(clockReview?.certified_time ?? entry.entry_time)
     const actualMin = d.getHours() * 60 + d.getMinutes()
     if (approvedLeavesToday.some((r) => r.leave_mode !== 'hourly')) return 0
     const ranges = approvedLeavesToday
@@ -613,7 +617,9 @@ export default function EmployeeTimeClock() {
                     </span>
                     <span className="w-[92px] text-center text-[11px]">
                       {e.entry_type === 'clock_in'
-                        ? lm > 0
+                        ? !clockReview ? 'รอตรวจสอบ' : clockReview.exempt
+                          ? <span className="text-emerald-700">รับรองแล้ว · ไม่นับสาย</span>
+                          : lm > 0
                           ? <span className="text-red-600 font-semibold">สาย {minutesToHHMM(lm)}</span>
                           : <span className="text-emerald-600 text-xs">ตรงเวลา</span>
                         : e.entry_type === 'clock_out'

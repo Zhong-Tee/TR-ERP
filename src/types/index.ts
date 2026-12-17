@@ -2178,6 +2178,7 @@ export interface HRScorePeriod {
  * เพื่อให้ทักท้วงคะแนนที่ยังคำนวณสดอยู่ได้ โดยไม่ต้องรอ HR บันทึกลง ledger ก่อน
  */
 export interface HRScoreAppeal {
+  late_decision?: { outcome: 'points_only' | 'exempt'; reason: string } | null
   payroll_approval?: { id: string; payable_day: number; note: string; approved_at: string } | null
   id: string
   /** มีค่าเฉพาะเมื่อตอนยื่นมีแถวใน ledger อยู่แล้ว */

@@ -5,11 +5,12 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 process.on('uncaughtException', error => { console.error(error.message, error.detail ?? '', error.hint ?? '', error.where?.slice(0, 300) ?? ''); process.exit(1) })
-const packagePath = process.argv[2] ?? '.tmp/late-accumulation-validation/node_modules/@electric-sql/pglite/dist/index.js'
+const packagePath = process.argv[2] ?? 'node_modules/@electric-sql/pglite/dist/index.js'
 const { PGlite } = await import(pathToFileURL(path.resolve(packagePath)).href)
 const db = new PGlite()
 await db.exec(await fs.readFile('scripts/fixtures/hr_late_accumulation.sql','utf8'))
 await db.exec(await fs.readFile('supabase/legacy-migrations/pre-baseline-20261104/653_hr_late_accumulation.sql','utf8'))
+await db.exec(await fs.readFile('supabase/migrations/20261215100000_hr_late_appeal_decisions.sql','utf8'))
 const employee = '00000000-0000-0000-0000-000000000011'
 const hr = '00000000-0000-0000-0000-000000000001'
 const ordinary = '00000000-0000-0000-0000-000000000002'
@@ -17,7 +18,7 @@ const today = (await db.query("SELECT (now() AT TIME ZONE 'Asia/Bangkok')::date:
 const date = offset => new Date(Date.parse(`${today}T00:00:00Z`) + offset*86400000).toISOString().slice(0,10)
 const query = (sql,params=[]) => db.query(sql,params)
 const reset = async () => {
-  await db.exec(`TRUNCATE hr_warnings,hr_time_entries,hr_time_certifications,hr_leave_requests,hr_late_exceptions,
+  await db.exec(`TRUNCATE hr_late_appeal_decisions,hr_score_appeals,hr_score_events,hr_warnings,hr_time_entries,hr_time_certifications,hr_leave_requests,hr_late_exceptions,
     hr_late_audit,hr_warning_approvals,hr_employee_work_calendar,hr_wfh_requests,hr_company_holidays;
     UPDATE us_users SET role='hr' WHERE id='${hr}'; SELECT set_config('request.jwt.claim.sub','${hr}',false);`)
   await query('SELECT hr_late_set_start_date($1::date)',[date(-1000)])
@@ -188,6 +189,98 @@ await test('employee acknowledges own warning but cannot change evidence or anot
   await query("SELECT set_config('request.jwt.claim.sub',$1,false)",[hr])
   assert.equal((await row()).current_level,'verbal'); assert.equal((await row()).late_count,0)
   assert.equal((await query("SELECT has_function_privilege('authenticated','hr_late_attendance_facts(date,date,uuid)','EXECUTE') allowed")).rows[0].allowed,false)
+})
+const appeal = async (status='pending',code='late_16_30',offset=-43) => (await query(
+  'INSERT INTO hr_score_appeals(employee_id,event_date,event_code,points,status,decision_note) VALUES($1,$2,$3,-2,$4,$5) RETURNING id',
+  [employee,date(offset),code,status,status==='accepted'?'ตรวจกล้องแล้ว':null])).rows[0].id
+const backlog = async () => (await query('SELECT hr_late_appeal_backlog() list')).rows[0].list
+const decide = (id,outcome='exempt',historical=false,note='มาตรงเวลา') =>
+  query('SELECT hr_review_late_appeal($1,$2,$3,$4)',[id,outcome,note,historical])
+const example = async () => {
+  await entry(-43,'08:48'); await entry(-29,'09:21'); await entry(-1,'08:41')
+  assert.equal((await row()).late_minutes,80)
+  return create()
+}
+await test('historical appeal requires confirmation, preserves original reviewer note and stops draft',async()=>{
+  const w=await example(), a=await appeal('accepted')
+  assert.equal((await backlog())[0].cases.length,1)
+  assert.equal((await row()).late_count,3)
+  await assert.rejects(decide(a),/สถานะ/)
+  await decide(a,'exempt',true)
+  assert.equal((await backlog()).length,0)
+  assert.equal((await query('SELECT * FROM hr_score_events')).rows.length,0)
+  assert.equal((await query('SELECT decision_note FROM hr_score_appeals')).rows[0].decision_note,'ตรวจกล้องแล้ว')
+  const r=await row()
+  assert.equal(r.late_count,2); assert.equal(r.late_minutes,62)
+  assert.equal(r.review_cases[0].id,w); assert.deepEqual(r.review_cases[0].changed_dates,[date(-43)])
+  await assert.rejects(transition(w,'submit_review'),/ทบทวน/)
+  await transition(w,'cancel','ยอดไม่ถึงเกณฑ์')
+  assert.equal((await row()).review_cases.length,0)
+  assert.equal((await row()).eligible,false)
+  await entry(0); assert.equal((await row()).next_level,'verbal'); await create()
+})
+await test('points only preserves lateness, credits exactly once and skips backlog',async()=>{
+  await example(); const a=await appeal()
+  await decide(a,'points_only')
+  await assert.rejects(decide(a,'exempt',true),/สถานะ/)
+  assert.equal((await query('SELECT sum(points) n FROM hr_score_events')).rows[0].n,'2')
+  assert.equal((await row()).late_count,3); assert.equal((await row()).review_required,false)
+  assert.equal((await backlog()).length,0)
+})
+await test('atomic exemption blocks approval and acknowledgement and flags closed warnings',async()=>{
+  for(const status of ['pending_review','pending_approval','pending_acknowledgement','acknowledged','closed']) {
+    await reset(); const w=await example(),a=await appeal()
+    await transition(w,'submit_review')
+    if(status!=='pending_review') await transition(w,'send_approval')
+    if(!['pending_review','pending_approval'].includes(status)) await transition(w,'approve')
+    if(['acknowledged','closed'].includes(status)) await acknowledge(w,0)
+    if(status==='closed') await transition(w,'close')
+    await decide(a)
+    assert.equal((await row()).review_cases[0].status,status)
+    if(status==='pending_review') await assert.rejects(transition(w,'send_approval'),/ทบทวน/)
+    if(status==='pending_approval') await assert.rejects(transition(w,'approve'),/ทบทวน/)
+    if(status==='pending_acknowledgement') await assert.rejects(acknowledge(w,0),/ทบทวน/)
+    if(status==='acknowledged') await assert.rejects(transition(w,'close'),/ทบทวน/)
+    await transition(w,'cancel','เพิกถอน')
+    assert.equal((await row()).late_minutes,62); assert.equal((await row()).current_level,null)
+  }
+})
+await test('certification takes precedence over a scan without destroying it',async()=>{
+  await entry(-1,'08:48')
+  await query("INSERT INTO hr_time_certifications(employee_id,work_date,entry_type,certified_time) VALUES($1,$2,'clock_in',$3)",[employee,date(-1),date(-1)+'T08:30:00+07:00'])
+  assert.equal((await summary()).ready_count,0); assert.equal(await row(),undefined)
+  await query("UPDATE hr_time_certifications SET certified_time=certified_time+interval '7 minutes'")
+  assert.equal((await row()).late_minutes,7)
+  assert.equal((await query('SELECT * FROM hr_time_entries')).rows.length,1)
+})
+await test('rejects non-daily appeals, missing reasons, stale decisions and unauthorized access',async()=>{
+  await assert.rejects(decide(await appeal('pending','late_repeat')),/รายวัน/)
+  await assert.rejects(decide(await appeal('pending','absent')),/รายวัน/)
+  const a=await appeal()
+  await assert.rejects(decide(a,'exempt',false,'  '),/เหตุผล/)
+  await assert.rejects(decide(a,'exempt',true),/สถานะ/)
+  await query("SELECT set_config('request.jwt.claim.sub',$1,false)",[ordinary])
+  await assert.rejects(decide(a),/สิทธิ์/); await assert.rejects(backlog,/สิทธิ์/)
+  assert.equal((await query('SELECT * FROM hr_score_events')).rows.length,0)
+})
+await test('historical review preserves manual exemptions and restricts employees to their own outcome',async()=>{
+  const a=await appeal('accepted')
+  await query("SELECT hr_late_set_exception($1,$2,true,'บันทึกเดิม')",[employee,date(-43)])
+  assert.equal((await backlog())[0].existing_exemption,'บันทึกเดิม')
+  await decide(a,'exempt',true)
+  assert.equal((await query('SELECT reason FROM hr_late_exceptions')).rows[0].reason,'บันทึกเดิม')
+  const own=async()=>(await query('SELECT hr_my_clock_in_review($1) result',[date(-43)])).rows[0].result
+  assert.equal((await own()).exempt,false)
+  await query("SELECT set_config('request.jwt.claim.sub',$1,false)",[ordinary])
+  assert.deepEqual(await own(),{exempt:true,certified_time:null})
+})
+await test('review across the company includes pre-counter appeals and excludes cumulative penalties',async()=>{
+  await appeal('accepted','late_repeat')
+  const a=await appeal('accepted','late_1_15',-1001)
+  assert.deepEqual((await backlog()).map(x=>x.id),[a])
+  await decide(a,'points_only',true)
+  assert.equal((await backlog()).length,0)
+  assert.equal((await query('SELECT * FROM hr_late_exceptions')).rows.length,0)
 })
 console.log(`${passed} PostgreSQL integration cases passed`)
 await db.close()

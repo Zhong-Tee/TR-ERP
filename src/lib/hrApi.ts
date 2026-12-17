@@ -2273,7 +2273,7 @@ export async function deleteTimeCertification(id: string) {
 
 export async function fetchScoreAppeals(filters?: { status?: string; employee_id?: string }) {
   let q = supabase.from('hr_score_appeals')
-    .select(`*, employee:hr_employees!employee_id(${SCORE_EMP_MINI}), reviewer:hr_employees!reviewed_by(${SCORE_EMP_MINI}), event:hr_score_events!score_event_id(*), payroll_approval:hr_daily_wage_approvals!appeal_id(id,payable_day,note,approved_at)`)
+    .select(`*, employee:hr_employees!employee_id(${SCORE_EMP_MINI}), reviewer:hr_employees!reviewed_by(${SCORE_EMP_MINI}), event:hr_score_events!score_event_id(*), late_decision:hr_late_appeal_decisions!appeal_id(outcome,reason), payroll_approval:hr_daily_wage_approvals!appeal_id(id,payable_day,note,approved_at)`)
     .order('created_at', { ascending: false })
   if (filters?.status) q = q.eq('status', filters.status)
   if (filters?.employee_id) q = q.eq('employee_id', filters.employee_id)
@@ -2312,12 +2312,13 @@ export async function acceptScoreAppeal(appealId: string, note?: string, payable
 }
 
 export async function rejectScoreAppeal(appealId: string, reviewerId: string, note?: string) {
-  const { error } = await supabase.from('hr_score_appeals').update({
+  const { data, error } = await supabase.from('hr_score_appeals').update({
     status: 'rejected',
     reviewed_by: reviewerId,
     reviewed_at: new Date().toISOString(),
     decision_note: note ?? null,
-  }).eq('id', appealId)
+  }).eq('id', appealId).eq('status', 'pending').select('id').maybeSingle()
   if (error) pgError(error)
+  if (!data) throw new Error('คำทักท้วงนี้พิจารณาแล้ว กรุณาโหลดข้อมูลใหม่')
   window.dispatchEvent(new Event('hr-score-appeals-changed'))
 }

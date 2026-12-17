@@ -15,7 +15,15 @@ export interface LateIncident {
   status: 'included' | 'exempt' | 'pending'
   reason: string | null
 }
+export interface LateCaseReview {
+  id: string
+  case_number: string
+  status: string
+  changed_dates: string[]
+  blocking: boolean
+}
 export interface LateAccumulationRow {
+  review_cases: LateCaseReview[]
   employee_id: string
   employee_code: string
   employee_name: string
@@ -92,4 +100,43 @@ export async function reviewLateWarning(warningId: string) {
   const { error } = await supabase.rpc('hr_late_review_warning', { p_warning: warningId })
   if (error) throw new Error(error.message)
   notifyLateChanged()
+}
+
+export type LateOutcome = 'points_only' | 'exempt'
+export interface LateAppealCandidate {
+  id: string
+  employee_code: string
+  employee_name: string
+  event_date: string
+  reason: string
+  decision_note: string | null
+  existing_exemption: string | null
+  cases: string[]
+}
+export async function fetchLateAppealBacklog(): Promise<LateAppealCandidate[]> {
+  const { data, error } = await supabase.rpc('hr_late_appeal_backlog')
+  if (error) throw new Error(error.message)
+  return data ?? []
+}
+export async function decideLateAppeal(id: string, outcome: LateOutcome, note: string, historical: boolean) {
+  const { error } = await supabase.rpc('hr_review_late_appeal', {
+    p_appeal: id, p_outcome: outcome, p_note: note.trim(), p_historical: historical,
+  })
+  if (error) throw new Error(error.message)
+  window.dispatchEvent(new Event('hr-score-appeals-changed'))
+  notifyLateChanged()
+}
+
+export async function fetchLateExemptions(from: string, to: string) {
+  const reasons = new Map<string, string>()
+  for (let offset = 0; ; offset += 500) {
+    let query = supabase.from('hr_late_exceptions').select('employee_id,work_date,reason')
+      .eq('exempt', true).order('work_date').order('employee_id')
+    if (from) query = query.gte('work_date', from)
+    if (to) query = query.lte('work_date', to)
+    const { data, error } = await query.range(offset, offset + 499)
+    if (error) throw new Error(error.message)
+    for (const row of data) reasons.set(`${row.employee_id}|${row.work_date}`, row.reason)
+    if (data.length < 500) return reasons
+  }
 }

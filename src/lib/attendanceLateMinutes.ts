@@ -12,9 +12,10 @@ export function attendanceLateMinutes(
   sched: Pick<HRWorkSchedule, 'work_start' | 'late_grace_min'>,
   leaves: HRLeaveRequest[],
   wfhRequests: HRWFHRequest[],
+  decision?: { exempt?: boolean; certifiedTime?: string },
 ): number {
-  if (entry.entry_type !== 'clock_in') return 0
-  const actual = new Date(entry.entry_time)
+  if (entry.entry_type !== 'clock_in' || decision?.exempt) return 0
+  const actual = new Date(decision?.certifiedTime ?? entry.entry_time)
   const actualMin = actual.getHours() * 60 + actual.getMinutes()
   const wfh = wfhRequests.find((r) =>
     r.employee_id === entry.employee_id && r.start_date <= entry.work_date && r.end_date >= entry.work_date,
