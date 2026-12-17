@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { useState, useEffect, useEffectEvent, useCallback, useRef, useMemo } from 'react'
 import { useAuthContext } from '../contexts/AuthContext'
 import { useMenuAccess } from '../contexts/MenuAccessContext'
 import type { QCItem, QCRecord, QCSession, QCAttempt, SettingsReason, InkType, QCChecklistTopic, QCChecklistItem, QCChecklistTopicProduct, QCCategoryGroup } from '../types'
@@ -64,6 +64,7 @@ import { stableOrderItemUnitKey } from '../lib/productionUnits'
 
 type QCView = 'qc' | 'reject' | 'report' | 'history' | 'settings'
 type QCStep = 'select' | 'working'
+const QC_REPEAT_GUARD_MS = 500
 type QcSkipEligibility = {
   eligible: boolean
   urgent: boolean
@@ -160,7 +161,16 @@ export default function QC() {
   const isViewOnly = roleViewOnly || (currentView === 'qc' && operationViewOnly)
   const [qcData, setQcData] = useState<{ items: QCItem[] }>({ items: [] })
   const [activeSessionItemUids, setActiveSessionItemUids] = useState<Set<string>>(new Set())
-  const [currentItem, setCurrentItem] = useState<QCItem | null>(null)
+  const [selectedUid, setSelectedUid] = useState<string | null>(null)
+  const [qcError, setQcError] = useState('')
+  const [scanBlocked, setScanBlocked] = useState(false)
+  const [savingQc, setSavingQc] = useState(false)
+  const [coolingDown, setCoolingDown] = useState(false)
+  const qcSaveLock = useRef(false)
+  const cooldownTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (cooldownTimer.current) clearTimeout(cooldownTimer.current)
+  }, [])
   const [barcodeQuery, setBarcodeQuery] = useState('')
   const [qcCategoryFilter, setQcCategoryFilter] = useState<string>('')
   const [categoryGroups, setCategoryGroups] = useState<QCCategoryGroup[]>([])
@@ -177,10 +187,6 @@ export default function QC() {
   const qcStepRef = useRef<QCStep>('select')
   const rejectLoadRequestRef = useRef(0)
   const currentItemStartedAtRef = useRef<string>(new Date().toISOString())
-
-  useEffect(() => {
-    if (currentItem?.uid) currentItemStartedAtRef.current = new Date().toISOString()
-  }, [currentItem?.uid])
 
   useEffect(() => {
     qcStepRef.current = qcState.step
@@ -292,7 +298,12 @@ export default function QC() {
   const [cgDeleteTarget, setCgDeleteTarget] = useState<QCCategoryGroup | null>(null)
 
   // Checklist for QC Operation (in-memory checkbox state)
-  const [checklistItems, setChecklistItems] = useState<(QCChecklistItem & { topic_name: string })[]>([])
+  const [checklist, setChecklist] = useState<{
+    product: string
+    items: (QCChecklistItem & { topic_name: string })[]
+    failed?: boolean
+  } | null>(null)
+  const [checklistRetry, setChecklistRetry] = useState(0)
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
 
   // Checklist for Reject view
@@ -333,7 +344,7 @@ export default function QC() {
   const qcCategoryGroup = useCallback(
     (raw: string | null | undefined): string => {
       const c = (raw || '').trim()
-      if (!c) return ''
+      if (!c) return 'ไม่ระบุหมวด'
       return categoryGroupMap.get(c.toUpperCase()) || c
     },
     [categoryGroupMap]
@@ -359,25 +370,30 @@ export default function QC() {
     return list
   }, [qcData.items, qcCategoryFilter, showNotQcOnly, qcCategoryGroup])
 
-  // ถ้าตั้งค่ากรุ๊ปใหม่แล้วชื่อกรุ๊ปที่เลือกอยู่หายไป ให้กลับไปแสดง "ทั้งหมด"
+  // Resolve selection from the visible list on every render, including filter changes.
+  const firstPending = itemsToShow.find((item) => item.status === 'pending')
+  const categoryDone = !!qcCategoryFilter && !firstPending
+  const currentItem = itemsToShow.find((item) => item.uid === selectedUid)
+    ?? (qcCategoryFilter ? firstPending ?? null : null)
+  const currentIndex = currentItem ? itemsToShow.indexOf(currentItem) : -1
+  const canRecordQc = !!qcCategoryFilter && !!qcState.sessionId && currentView === 'qc'
+    && !isViewOnly && !loading && !savingQc && !coolingDown && !scanBlocked && !barcodeQuery.trim()
+    && currentItem?.status === 'pending' && qcCategoryGroup(currentItem.product_category) === qcCategoryFilter
+
+  function chooseCategory(category: string) {
+    if (qcSaveLock.current) return
+    setSelectedUid(null)
+    setQcCategoryFilter(category)
+    setBarcodeQuery('')
+    setScanBlocked(false)
+    setQcError('')
+  }
+
   useEffect(() => {
     if (qcCategoryFilter && !qcCategoryOptions.includes(qcCategoryFilter)) {
-      setQcCategoryFilter('')
+      chooseCategory('')
     }
   }, [qcCategoryOptions, qcCategoryFilter])
-
-  // เมื่อสลับตัวกรอง/ข้อมูลเปลี่ยน ให้เลือก currentItem ให้สอดคล้องกับรายการที่แสดง
-  useEffect(() => {
-    if (qcState.step !== 'working') return
-    if (itemsToShow.length === 0) {
-      setCurrentItem(null)
-      return
-    }
-    if (!currentItem || !itemsToShow.includes(currentItem)) {
-      const firstPending = itemsToShow.find((i) => i.status === 'pending')
-      setCurrentItem(firstPending || itemsToShow[0])
-    }
-  }, [qcState.step, itemsToShow])
 
   /** รายการคงเหลือ (สถานะ pending) แยกตามหมวดสินค้า — ใช้เป็นตัวแทนแผนกในระบบปัจจุบัน */
   const remainingByDept = useMemo(() => {
@@ -733,18 +749,21 @@ export default function QC() {
 
   // Reset checklist selection whenever the *selected item* changes (even if product_code is the same).
   useEffect(() => {
+    if (currentItem?.uid) currentItemStartedAtRef.current = new Date().toISOString()
     setCheckedIds(new Set())
   }, [currentItem?.uid])
 
   useEffect(() => {
-    if (currentItem?.product_code) {
-      fetchChecklistForProduct(currentItem.product_code)
-        .then(setChecklistItems)
-        .catch(() => setChecklistItems([]))
-    } else {
-      setChecklistItems([])
+    const product = currentItem?.product_code
+    let cancelled = false
+    setChecklist(null)
+    if (product) {
+      fetchChecklistForProduct(product)
+        .then((items) => { if (!cancelled) setChecklist({ product, items }) })
+        .catch(() => { if (!cancelled) setChecklist({ product, items: [], failed: true }) })
     }
-  }, [currentItem?.product_code])
+    return () => { cancelled = true }
+  }, [currentItem?.product_code, checklistRetry])
 
   // Reset reject checklist selection whenever the *selected reject record* changes.
   useEffect(() => {
@@ -761,7 +780,9 @@ export default function QC() {
     }
   }, [currentRejectItem?.product_code])
 
-  const allChecklistChecked = checklistItems.length === 0 || checklistItems.every((item) => checkedIds.has(item.id))
+  const checklistItems = checklist?.product === currentItem?.product_code ? checklist?.items ?? [] : []
+  const checklistLoading = !!currentItem?.product_code && checklist?.product !== currentItem.product_code
+  const allChecklistChecked = !checklistLoading && !checklist?.failed && checklistItems.every((item) => checkedIds.has(item.id))
   const allRejectChecklistChecked =
     rejectChecklistItems.length === 0 || rejectChecklistItems.every((item) => rejectCheckedIds.has(item.id))
 
@@ -776,7 +797,7 @@ export default function QC() {
     const shouldViewOnly = roleViewOnly || viewOnly
     setLoading(true)
     setOperationViewOnly(shouldViewOnly)
-    setQcCategoryFilter('')
+    chooseCategory('')
     try {
       const skipTrack = shouldViewOnly
       if (!skipTrack) await ensurePlanDeptStart(woName)
@@ -858,9 +879,7 @@ export default function QC() {
       setQcData({ items })
       setActiveSessionItemUids(new Set(items.map((item) => item.uid)))
       setQcState({ step: 'working', startTime, filename, sessionId })
-      const first = items.find((i) => i.status === 'pending') || items[0]
-      setCurrentItem(first)
-      focusBarcodeInput()
+      if (shouldViewOnly) setSelectedUid(items[0]?.uid ?? null)
     } catch (e: any) {
       alert('โหลดไม่สำเร็จ: ' + (e?.message || e))
     } finally {
@@ -884,33 +903,43 @@ export default function QC() {
     setQcState({ step: 'select', startTime: null, filename: '', sessionId: null })
     setQcData({ items: [] })
     setActiveSessionItemUids(new Set())
-    setCurrentItem(null)
-    setQcCategoryFilter('')
+    chooseCategory('')
     setOperationViewOnly(false)
     clearSessionBackup()
     loadWorkOrders()
   }
 
   function handleScan() {
+    if (qcSaveLock.current || failReasonModalOpen) return
     const q = barcodeQuery.trim().toUpperCase()
-    const found = qcData.items.find((i) => i.uid === q)
+    if (!q) return
+    const found = itemsToShow.find((i) => i.uid === q)
     if (found) {
-      setCurrentItem(found)
+      selectItem(found)
+    } else {
+      const scanned = qcData.items.find((i) => i.uid === q)
+      setScanBlocked(true)
       setBarcodeQuery('')
-    } else if (q) {
-      alert('ไม่พบ UID นี้')
+      setQcError(!scanned ? 'ไม่พบ UID นี้ กรุณาสแกนใหม่หรือเลือกรายการ'
+        : qcCategoryFilter && qcCategoryGroup(scanned.product_category) !== qcCategoryFilter
+          ? `${q} อยู่คนละหมวด กรุณาสแกนใหม่หรือเลือกรายการในหมวด ${qcCategoryFilter}`
+          : 'รายการนี้ตรวจแล้ว กรุณาเลือกชิ้นที่ยังไม่ได้ตรวจ')
     }
     barcodeInputRef.current?.focus({ preventScroll: true })
   }
 
   function selectItem(item: QCItem) {
-    setCurrentItem(item)
+    if (qcSaveLock.current || failReasonModalOpen || !itemsToShow.includes(item)) return
+    setSelectedUid(item.uid)
+    setBarcodeQuery('')
+    setScanBlocked(false)
+    setQcError('')
   }
 
   function navigateItem(delta: number) {
-    const idx = qcData.items.indexOf(currentItem!)
-    const next = qcData.items[idx + delta]
-    if (next) setCurrentItem(next)
+    if (currentIndex < 0) return
+    const next = itemsToShow[currentIndex + delta]
+    if (next) selectItem(next)
   }
 
   function openFailReasonModal(context: 'qc' | 'reject') {
@@ -933,31 +962,45 @@ export default function QC() {
     if (!reason) return
     closeFailReasonModal()
     if (failReasonContext === 'qc') {
-      applyFailReasonQc(reason)
+      void saveInitialResult('fail', reason)
     } else {
       if (reason) applyFailReasonReject(reason)
     }
   }
 
-  async function applyFailReasonQc(reason: string | null) {
-    if (isViewOnly) { alert('โหมดดูอย่างเดียว ไม่สามารถบันทึกผล QC ได้'); return }
-    if (!currentItem || !qcState.sessionId) return
-    const updated = { ...currentItem, status: 'fail' as const, fail_reason: reason ?? undefined, check_time: new Date() }
+  // Wait for a quiet interval after a save so rapid taps cannot approve the next unit.
+  function guardNextResult() {
+    if (cooldownTimer.current) clearTimeout(cooldownTimer.current)
+    setCoolingDown(true)
+    cooldownTimer.current = setTimeout(() => {
+      cooldownTimer.current = null
+      setCoolingDown(false)
+    }, QC_REPEAT_GUARD_MS)
+  }
+
+  async function saveInitialResult(status: 'pass' | 'fail', reason?: string) {
+    if (qcSaveLock.current || cooldownTimer.current || !canRecordQc || !currentItem || !qcState.sessionId) return
+    if (status === 'pass' && !allChecklistChecked) return
+    qcSaveLock.current = true
+    setSavingQc(true)
+    setQcError('')
+    const updated = { ...currentItem, status, fail_reason: reason, check_time: new Date() }
     try {
       await saveQcRecord(qcState.sessionId, updated, qcUsername, currentItemStartedAtRef.current)
-    } catch (e: any) {
-      alert('บันทึกไม่สำเร็จ: ' + (e?.message || e))
-      return
+      setQcData((prev) => ({
+        items: prev.items.map((item) => item === currentItem ? updated : item),
+      }))
+      // A null selection falls back to the first pending unit in this category, or stops.
+      const next = itemsToShow.slice(currentIndex + 1).find((item) => item.status === 'pending')
+      setSelectedUid(next?.uid ?? null)
+      setBarcodeQuery('')
+      guardNextResult()
+    } catch (error) {
+      setQcError('บันทึกไม่สำเร็จ กรุณาตรวจสอบแล้วลองอีกครั้ง ' + (error instanceof Error ? error.message : ''))
+    } finally {
+      qcSaveLock.current = false
+      setSavingQc(false)
     }
-    setQcData((prev) => ({
-      items: prev.items.map((i) =>
-        i.uid === currentItem.uid ? { ...i, status: 'fail' as const, fail_reason: reason ?? undefined, check_time: new Date() } : i
-      ),
-    }))
-    const nextIdx = qcData.items.indexOf(currentItem) + 1
-    if (qcData.items[nextIdx]) setCurrentItem(qcData.items[nextIdx])
-    setBarcodeQuery('')
-    focusBarcodeInput()
   }
 
   async function applyFailReasonReject(reason: string) {
@@ -987,37 +1030,11 @@ export default function QC() {
     }
   }
 
-  async function markStatus(status: 'pass' | 'fail') {
-    if (isViewOnly) { alert('บัญชี superadmin/admin ไม่อนุญาตให้ทำงาน QC สามารถดูข้อมูลได้อย่างเดียว'); return }
-    if (!currentItem) return
-    if (status === 'pass' && !allChecklistChecked) {
-      alert('กรุณาตรวจเช็คเช็คลิสให้ครบทุกหัวข้อก่อนกด ผ่าน')
-      return
-    }
-    if (status === 'pass' && currentItem.status === 'fail') {
-      alert('รายการนี้ถูก Reject แล้ว กรุณาไปกด QC PASS ที่เมนู Reject')
-      return
-    }
-    if (status === 'pass') {
-      if (qcState.sessionId) {
-        try {
-          await saveQcRecord(qcState.sessionId, { ...currentItem, status: 'pass' }, qcUsername, currentItemStartedAtRef.current)
-        } catch (e: any) {
-          alert('บันทึกไม่สำเร็จ: ' + (e?.message || e))
-          return
-        }
-      }
-      const updatedItems = qcData.items.map((i) =>
-        i.uid === currentItem.uid ? { ...i, status: 'pass' as const, check_time: new Date() } : i
-      )
-      setQcData({ items: updatedItems })
-      const nextIdx = qcData.items.indexOf(currentItem) + 1
-      if (qcData.items[nextIdx]) setCurrentItem(qcData.items[nextIdx])
-      setBarcodeQuery('')
-      focusBarcodeInput()
-    } else {
-      openFailReasonModal('qc')
-    }
+  function markStatus(status: 'pass' | 'fail') {
+    if (cooldownTimer.current) return guardNextResult()
+    if (!canRecordQc || qcSaveLock.current) return
+    if (status === 'pass') void saveInitialResult('pass')
+    else openFailReasonModal('qc')
   }
 
   async function finishSession() {
@@ -1061,8 +1078,7 @@ export default function QC() {
       setQcState({ step: 'select', startTime: null, filename: '', sessionId: null })
       setQcData({ items: [] })
       setActiveSessionItemUids(new Set())
-      setCurrentItem(null)
-      setQcCategoryFilter('')
+      chooseCategory('')
       const finishedWoName = qcState.filename.startsWith('WO-') ? qcState.filename.slice(3) : ''
       if (finishedWoName) {
         hiddenCompletedWorkOrdersRef.current.add(finishedWoName)
@@ -1671,22 +1687,12 @@ export default function QC() {
     }
   }
 
-  function navigateItemInList(delta: number) {
-    if (!currentItem || itemsToShow.length === 0) return
-    const idx = itemsToShow.indexOf(currentItem)
-    const nextIdx = idx === -1 ? 0 : idx + delta
-    const next = itemsToShow[nextIdx]
-    if (next) setCurrentItem(next)
-  }
-
   function handleKeydown(e: React.KeyboardEvent) {
-    if (document.querySelector('[data-cover-dialog]')) return
+    if (document.querySelector('[data-cover-dialog], [data-modal-content]')) return
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement).tagName)) return
     if (currentView === 'qc' && qcState.step === 'working') {
-      if (e.key === 'ArrowLeft') navigateItem(-1)
-      if (e.key === 'ArrowRight') navigateItem(1)
-      if (e.key === 'ArrowUp') { e.preventDefault(); navigateItemInList(-1) }
-      if (e.key === 'ArrowDown') { e.preventDefault(); navigateItemInList(1) }
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); navigateItem(-1) }
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); navigateItem(1) }
     }
     if (currentView === 'reject' && currentRejectItem && activeRejectTab !== 'queue') {
       if (e.key === 'ArrowLeft') navigateRejectItem(-1)
@@ -1695,55 +1701,35 @@ export default function QC() {
   }
 
   useEffect(() => {
-    if (currentView === 'qc' && qcState.step === 'working' && !failReasonModalOpen) {
+    if (currentView === 'qc' && qcState.step === 'working' && !failReasonModalOpen && currentItem?.uid) {
       focusBarcodeInput()
     }
   }, [currentView, qcState.step, currentItem?.uid, failReasonModalOpen, focusBarcodeInput])
 
+  // Always read the latest checklist, selection and save state, even for the same UID.
+  const onGlobalKeydown = useEffectEvent((e: KeyboardEvent) => {
+    const target = e.target instanceof HTMLElement ? e.target : null
+    const isSpace = e.key === ' ' || e.code === 'Space'
+    const isZero = e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0'
+    if ((!isSpace && !isZero) || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return
+    if (target?.closest('[data-cover-control],button,a') || document.querySelector('[data-cover-dialog], [data-modal-content]')) return
+    if (target?.isContentEditable || (target?.matches('input,textarea,select')
+      && !(target === barcodeInputRef.current && !barcodeQuery.trim()))) return
+
+    if (currentView === 'qc' && qcState.step === 'working') {
+      e.preventDefault()
+      if (e.repeat || failReasonModalOpen || loading || !currentItem) return
+      markStatus(isSpace ? 'pass' : 'fail')
+    } else if (currentView === 'reject' && currentRejectItem && activeRejectTab !== 'queue') {
+      e.preventDefault()
+      if (!e.repeat && !failReasonModalOpen && !loading) void markRejectStatus(isSpace ? 'pass' : 'fail')
+    }
+  })
+
   useEffect(() => {
-    const onGlobalKeydown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null
-      const tagName = (target?.tagName || '').toUpperCase()
-      const isInputLike = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tagName) || !!target?.isContentEditable
-      const isBarcodeInputFocused = target === barcodeInputRef.current
-      const isSpace = e.key === ' ' || e.code === 'Space'
-      const isZero = e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0'
-      const isShortcut = isSpace || isZero
-
-      if (!isShortcut || target?.closest('[data-cover-control]') || document.querySelector('[data-cover-dialog]')) return
-      if (failReasonModalOpen || loading) return
-
-      // อนุญาตคีย์ลัดตอนโฟกัสช่องสแกนเฉพาะเมื่อยังไม่ได้พิมพ์/สแกนค่าใด ๆ
-      if (isInputLike && !(isBarcodeInputFocused && barcodeQuery.trim() === '')) return
-
-      if (currentView === 'qc' && qcState.step === 'working' && currentItem) {
-        e.preventDefault()
-        if (isSpace) void markStatus('pass')
-        else if (isZero) void markStatus('fail')
-        return
-      }
-
-      if (currentView === 'reject' && currentRejectItem && activeRejectTab !== 'queue') {
-        e.preventDefault()
-        if (isSpace) void markRejectStatus('pass')
-        else if (isZero) void markRejectStatus('fail')
-      }
-    }
-
     window.addEventListener('keydown', onGlobalKeydown)
-    return () => {
-      window.removeEventListener('keydown', onGlobalKeydown)
-    }
-  }, [
-    currentView,
-    qcState.step,
-    currentItem,
-    currentRejectItem,
-    activeRejectTab,
-    failReasonModalOpen,
-    loading,
-    barcodeQuery,
-  ])
+    return () => window.removeEventListener('keydown', onGlobalKeydown)
+  }, [])
 
   return (
     <div className="w-full flex-1 min-h-0 flex flex-col outline-none" onKeyDown={handleKeydown} tabIndex={0}>
@@ -1754,6 +1740,7 @@ export default function QC() {
             {filteredMenus.map((m) => (
               <button
                 key={m.id}
+                disabled={savingQc}
                 onClick={() => setCurrentView(m.id)}
                 className={`py-3 px-3 sm:px-4 rounded-t-xl border-b-2 font-semibold text-base whitespace-nowrap flex-shrink-0 transition-colors ${
                   currentView === m.id ? 'border-blue-500 text-blue-600' : 'border-transparent text-gray-500 hover:text-blue-600'
@@ -1940,7 +1927,11 @@ export default function QC() {
                     <div className="flex flex-wrap items-center gap-2 lg:justify-end">
                       <button
                         type="button"
-                        onClick={() => setShowNotQcOnly((v) => !v)}
+                        disabled={savingQc}
+                        onClick={() => {
+                          setSelectedUid(currentItem?.status === 'pending' ? currentItem.uid : null)
+                          setShowNotQcOnly((v) => !v)
+                        }}
                         className={`px-3 py-1.5 rounded-lg text-sm font-semibold border transition-colors whitespace-nowrap ${
                           showNotQcOnly
                             ? 'bg-blue-600 border-blue-600 text-white hover:bg-blue-700'
@@ -1967,6 +1958,7 @@ export default function QC() {
                       )}
                       <input
                         ref={barcodeInputRef}
+                        disabled={savingQc}
                         type="text"
                         value={barcodeQuery}
                         onChange={(e) => setBarcodeQuery(e.target.value)}
@@ -1974,7 +1966,7 @@ export default function QC() {
                         placeholder="สแกน UID"
                         className="border rounded-lg px-3 py-1.5 w-48 uppercase"
                       />
-                      <button onClick={handleScan} className="px-4 py-1.5 bg-gray-100 rounded-lg hover:bg-gray-200">
+                      <button disabled={savingQc} onClick={handleScan} className="px-4 py-1.5 bg-gray-100 rounded-lg hover:bg-gray-200">
                         ค้นหา
                       </button>
                       {canFinishSession && (
@@ -1982,7 +1974,7 @@ export default function QC() {
                           FINISH JOB
                         </button>
                       )}
-                      <button onClick={handleSwitchJob} className="px-4 py-1.5 border border-blue-500 text-blue-600 rounded-lg hover:bg-blue-50">
+                      <button disabled={savingQc} onClick={handleSwitchJob} className="px-4 py-1.5 border border-blue-500 text-blue-600 rounded-lg hover:bg-blue-50">
                         สลับใบงาน
                       </button>
                     </div>
@@ -2000,18 +1992,30 @@ export default function QC() {
                       <div className="text-sm font-bold text-gray-700 uppercase tracking-wide">รายการ</div>
                       {qcCategoryOptions.length > 0 && (
                         <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2">
-                          <label className="text-sm text-gray-600 font-medium whitespace-nowrap shrink-0">หมวดหมู่สินค้า</label>
+                          <label htmlFor="qc-category" className="text-sm text-gray-600 font-medium whitespace-nowrap shrink-0">หมวดหมู่สินค้า</label>
                           <select
+                            id="qc-category"
+                            disabled={savingQc}
                             value={qcCategoryFilter}
-                            onChange={(e) => setQcCategoryFilter(e.target.value)}
+                            onChange={(e) => chooseCategory(e.target.value)}
                             className="flex-1 min-w-0 rounded-lg border border-gray-200 px-2.5 py-2 text-sm"
                           >
-                            <option value="">ทั้งหมด</option>
+                            <option value="">ทั้งหมด (ดูเท่านั้น)</option>
                             {qcCategoryOptions.map((opt) => (
                               <option key={opt} value={opt}>{opt}</option>
                             ))}
                           </select>
                         </div>
+                      )}
+                      {qcError && <p role="alert" className="text-sm text-red-700">{qcError}</p>}
+                      {!isViewOnly && !qcCategoryFilter && (
+                        <p className="text-sm text-blue-700">เลือกหมวดสินค้าก่อนเริ่มตรวจ QC</p>
+                      )}
+                      {categoryDone && (
+                        <p role="status" className="rounded-lg bg-blue-50 p-2 text-sm font-semibold text-blue-800">
+                          ตรวจครบหมวด {qcCategoryFilter} แล้ว
+                          {remainingItems > 0 && ' เลือกหมวดถัดไปเพื่อเริ่มตรวจ'}
+                        </p>
                       )}
                     </div>
                     <div className="flex-1 overflow-y-auto p-2 space-y-2">
@@ -2020,7 +2024,7 @@ export default function QC() {
                           key={item.uid}
                           id={'item-' + item.uid}
                           onClick={() => selectItem(item)}
-                          className={`p-3 rounded-lg border cursor-pointer flex justify-between items-start gap-2 ${
+                          className={`p-3 rounded-lg border flex justify-between items-start gap-2 ${savingQc ? 'cursor-wait' : 'cursor-pointer'} ${
                             item === currentItem ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-400' : 'border-gray-200 hover:bg-gray-50'
                           }`}
                         >
@@ -2202,38 +2206,36 @@ export default function QC() {
                               โหมดดูอย่างเดียว — ไม่บันทึกเวลาเริ่มและไม่สามารถทำ QC ได้
                             </div>
                           ) : (
-                          <div className="flex gap-4">
-                            <button
-                              onClick={() => markStatus('fail')}
-                              className="flex-1 py-3 bg-red-500 text-white rounded-xl font-bold hover:bg-red-600"
-                            >
-                              ไม่ผ่าน (0)
-                            </button>
-                            <button
-                              onClick={() => markStatus('pass')}
-                              disabled={!allChecklistChecked || currentItem.status === 'fail'}
-                              title={
-                                currentItem.status === 'fail'
-                                  ? 'รายการนี้ถูก Reject แล้ว กรุณาไปกด QC PASS ที่เมนู Reject'
-                                  : !allChecklistChecked
-                                    ? 'กรุณาตรวจเช็คเช็คลิสให้ครบทุกหัวข้อก่อน'
-                                    : ''
-                              }
-                              className={`flex-1 py-3 rounded-xl font-bold ${
-                                allChecklistChecked && currentItem.status !== 'fail'
-                                  ? 'bg-green-500 text-white hover:bg-green-600'
-                                  : 'bg-green-300 text-white cursor-not-allowed opacity-60'
-                              }`}
-                            >
-                              ผ่าน (Space)
-                            </button>
-                          </div>
+                            <div className="space-y-2">
+                              {currentItem.status !== 'pending' && (
+                                <p className="text-center text-sm text-gray-600">
+                                  {currentItem.status === 'pass' ? 'ตรวจผ่านแล้ว' : 'ตรวจไม่ผ่านแล้ว กรุณาตรวจซ้ำที่เมนูงานไม่ผ่าน'}
+                                </p>
+                              )}
+                              <div className="flex gap-4">
+                                <button
+                                  onClick={() => markStatus('fail')}
+                                  disabled={!canRecordQc}
+                                  className="flex-1 py-3 bg-red-500 text-white rounded-xl font-bold hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed"
+                                >
+                                  ไม่ผ่าน (0)
+                                </button>
+                                <button
+                                  onClick={() => markStatus('pass')}
+                                  disabled={!canRecordQc || !allChecklistChecked}
+                                  title={!allChecklistChecked ? 'กรุณาตรวจเช็กลิสต์ให้ครบทุกหัวข้อก่อน' : ''}
+                                  className="flex-1 py-3 bg-green-500 text-white rounded-xl font-bold hover:bg-green-600 disabled:opacity-50 disabled:cursor-not-allowed"
+                                >
+                                  {savingQc ? 'กำลังบันทึก…' : 'ผ่าน (Space)'}
+                                </button>
+                              </div>
+                            </div>
                           )}
                           <div className="flex gap-4">
-                            <button onClick={() => navigateItem(-1)} className="flex-1 py-2 bg-blue-600 text-white rounded-xl hover:bg-blue-700 font-bold">
+                            <button disabled={savingQc || currentIndex <= 0} onClick={() => navigateItem(-1)} className="disabled:opacity-40 flex-1 py-2 bg-blue-600 text-white rounded-xl hover:bg-blue-700 font-bold">
                               ก่อนหน้า
                             </button>
-                            <button onClick={() => navigateItem(1)} className="flex-1 py-2 bg-blue-600 text-white rounded-xl hover:bg-blue-700 font-bold">
+                            <button disabled={savingQc || currentIndex >= itemsToShow.length - 1} onClick={() => navigateItem(1)} className="disabled:opacity-40 flex-1 py-2 bg-blue-600 text-white rounded-xl hover:bg-blue-700 font-bold">
                               ถัดไป
                             </button>
                           </div>
@@ -2241,7 +2243,9 @@ export default function QC() {
                       </>
                     ) : (
                       <div className="flex flex-col items-center justify-center flex-1 text-gray-400">
-                        <p className="text-lg">สแกนบาร์โค้ดเพื่อเริ่ม</p>
+                        <p className="text-lg text-center text-gray-600">
+                          {categoryDone ? 'ไม่มีรายการรอตรวจในหมวดนี้' : isViewOnly ? 'เลือกรายการเพื่อดูรายละเอียด' : 'เลือกหมวดสินค้าทางซ้ายเพื่อเริ่มตรวจ'}
+                        </p>
                       </div>
                     )}
                   </div>
@@ -2257,6 +2261,13 @@ export default function QC() {
                     <div className="flex-1 overflow-y-auto p-2 space-y-1">
                       {!currentItem ? (
                         <div className="py-8 text-center text-gray-400 text-sm">เลือกรายการเพื่อดูเช็คลิส</div>
+                      ) : checklistLoading ? (
+                        <p className="py-6 text-center text-gray-500">กำลังโหลดเช็กลิสต์…</p>
+                      ) : checklist?.failed ? (
+                        <div className="py-6 text-center text-red-700" role="alert">
+                          โหลดเช็กลิสต์ไม่สำเร็จ
+                          <button type="button" className="ml-2 underline" onClick={() => setChecklistRetry((n) => n + 1)}>ลองใหม่</button>
+                        </div>
                       ) : checklistItems.length === 0 ? (
                         <div className="py-8 text-center text-gray-400 text-sm">ไม่มีรายการเช็คลิสสำหรับสินค้านี้</div>
                       ) : (
@@ -2287,7 +2298,7 @@ export default function QC() {
                                         return next
                                       })
                                     }}
-                                    disabled={isViewOnly}
+                                    disabled={isViewOnly || savingQc || !qcCategoryFilter || currentItem.status !== 'pending'}
                                     className="w-4 h-4 rounded border-gray-300 text-green-600 focus:ring-green-500 shrink-0"
                                   />
                                   <span className={`flex-1 text-sm ${checkedIds.has(item.id) ? 'line-through text-gray-400' : 'text-gray-700'}`}>
@@ -2312,9 +2323,10 @@ export default function QC() {
                         })()
                       )}
                     </div>
-                    {checklistItems.length > 0 && !isViewOnly && (
+                    {checklistItems.length > 0 && !isViewOnly && qcCategoryFilter && currentItem?.status === 'pending' && (
                       <div className="shrink-0 p-2 border-t bg-gray-50">
                         <button
+                          disabled={savingQc}
                           onClick={() => {
                             if (checkedIds.size === checklistItems.length) {
                               setCheckedIds(new Set())
